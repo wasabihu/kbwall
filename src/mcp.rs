@@ -466,6 +466,7 @@ pub(crate) fn run_stdio_server(cfg: &KbConfig) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{env, fs};
 
     fn sample_cfg(allow_read: bool) -> KbConfig {
         KbConfig::parse_toml(
@@ -687,5 +688,98 @@ group = "notes"
         assert!(text.contains(&expected_path), "missing path in:\n{text}");
         assert!(text.contains("snippet: Zero unsafe and zero unwrap in production paths."));
         assert!(!text.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn negative_control_kb_read_toggle_blocks_direct_tool_call_and_secret_paths() {
+        let tmp = env::temp_dir().join(format!("kbwall_mcp_neg_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).unwrap();
+        let good = tmp.join("note.md");
+        fs::write(&good, "line one\nline two\n").unwrap();
+        let secret = tmp.join("prod.env");
+        fs::write(&secret, "API_KEY=do_not_leak\n").unwrap();
+
+        let make_cfg = |allow_read: bool| {
+            KbConfig::parse_toml(
+                &format!(
+                    r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+allow_passage_read = {allow_read}
+
+[[sources]]
+key = "notes"
+name = "Notes"
+path = "{}"
+prefix = "kb-notes"
+group = "notes"
+"#,
+                    tmp.display().to_string().replace('\\', "\\\\")
+                ),
+                Path::new("mcp_ctrl.toml"),
+            )
+            .unwrap()
+        };
+
+        let call_read = |cfg: &KbConfig, target: &Path| {
+            let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+            handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "kb_read",
+                        "arguments": {
+                            "path": target.display().to_string(),
+                            "start_line": 1,
+                            "end_line": 5
+                        }
+                    }
+                }),
+                cfg,
+                &client,
+            )
+            .unwrap()
+        };
+
+        // Control 1: allow_passage_read = true allows reading normal file, blocks built-in secret.
+        let cfg_on = make_cfg(true);
+        let ok_resp = call_read(&cfg_on, &good);
+        assert_eq!(
+            ok_resp.pointer("/result/isError").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert!(ok_resp
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("line one"));
+
+        let secret_resp = call_read(&cfg_on, &secret);
+        assert_eq!(
+            secret_resp
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
+            Some(true),
+            "kb_read must refuse built-in secret file even when allow_passage_read=true"
+        );
+
+        // Control 2: allow_passage_read = false MUST block direct `tools/call("kb_read")`,
+        // not merely hide it from `tools/list`.
+        let cfg_off = make_cfg(false);
+        let denied_resp = call_read(&cfg_off, &good);
+        assert_eq!(
+            denied_resp
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
+            Some(true),
+            "direct kb_read tool call must fail closed when allow_passage_read=false"
+        );
+
+        drop(fs::remove_dir_all(&tmp));
     }
 }

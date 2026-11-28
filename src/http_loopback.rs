@@ -603,4 +603,65 @@ mod tests {
         assert!(err.contains("Premature EOF"));
         srv.join().unwrap();
     }
+
+    #[test]
+    fn negative_control_airgap_toggle_and_immutable_protocol_guards() {
+        // Control pair 1: `allow_non_loopback` toggles ONLY private/remote HTTP host checks.
+        assert!(
+            LoopbackEndpoint::parse("http://10.0.0.5:9200", false).is_err(),
+            "air-gap default must reject non-loopback IP"
+        );
+        assert!(
+            LoopbackEndpoint::parse("http://10.0.0.5:9200", true).is_ok(),
+            "control: explicit opt-in allows trusted private HTTP endpoint"
+        );
+        assert!(
+            LoopbackEndpoint::parse("http://example.com:9200", false).is_err(),
+            "air-gap default must reject public hostname"
+        );
+        assert!(
+            LoopbackEndpoint::parse("http://example.com:9200", true).is_ok(),
+            "control: explicit opt-in allows non-loopback hostname"
+        );
+
+        // Control pair 2: immutable security invariants MUST hold even when allow_non_loopback=true.
+        for allow_remote in [false, true] {
+            assert!(
+                LoopbackEndpoint::parse("https://127.0.0.1:9200", allow_remote).is_err(),
+                "HTTPS must always be blocked regardless of allow_non_loopback={allow_remote}"
+            );
+            assert!(
+                LoopbackEndpoint::parse("http://user:pass@127.0.0.1:9200", allow_remote).is_err(),
+                "URL credentials must always be blocked regardless of allow_non_loopback={allow_remote}"
+            );
+            assert!(
+                LoopbackEndpoint::parse("http://127.0.0.1:9200/a\r\nX-Inject: 1", allow_remote)
+                    .is_err(),
+                "CRLF injection must always be blocked regardless of allow_non_loopback={allow_remote}"
+            );
+            assert!(
+                LoopbackEndpoint::parse("http://127.0.0.1:9200/x/../y", allow_remote).is_err(),
+                "base_path traversal must always be blocked regardless of allow_non_loopback={allow_remote}"
+            );
+        }
+
+        // Control pair 3: ReadOnlyHttpClient permits only `/_search` POST and rejects write endpoints.
+        let ep = LoopbackEndpoint::parse("http://127.0.0.1:9200", false).unwrap();
+        let client = ReadOnlyHttpClient::new(ep);
+        for forbidden in [
+            "/_bulk",
+            "/idx/_doc/1",
+            "/_delete_by_query",
+            "/_search/../_bulk",
+        ] {
+            let err = client
+                .post_search_json(forbidden, &serde_json::json!({}), Duration::from_secs(1))
+                .unwrap_err();
+            assert!(
+                err.status == 400 || err.status == 403,
+                "forbidden POST {forbidden} must fail closed, got {}",
+                err.status
+            );
+        }
+    }
 }

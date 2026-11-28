@@ -1039,4 +1039,95 @@ exclude = ["payroll/**"]
         ));
         assert!(!path_matches_glob("docs/guide.md", "guide.md", "*.key"));
     }
+
+    #[test]
+    fn negative_control_symlink_escape_immutable_secrets_and_read_toggle() {
+        let tmp = env::temp_dir().join(format!("kbwall_neg_ctrl_{}_{}", std::process::id(), "sec"));
+        let root = tmp.join("allowed");
+        let outside = tmp.join("outside");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let normal_file = root.join("readme.md");
+        fs::write(&normal_file, "safe content\n").unwrap();
+        let outside_secret = outside.join("vault.txt");
+        fs::write(&outside_secret, "top secret outside root\n").unwrap();
+
+        // Create built-in secret files inside the allowed root.
+        let built_in_targets = [
+            ".env",
+            "server.key",
+            "cert.pem",
+            "id_ed25519",
+            "my_secret_notes.txt",
+            "state.sqlite",
+        ];
+        for name in built_in_targets {
+            fs::write(root.join(name), "SECRET=1\n").unwrap();
+        }
+
+        let make_cfg = |allow_read: bool| {
+            let toml_cfg = format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+exclude = []
+allow_passage_read = {allow_read}
+
+[[sources]]
+key = "allowed"
+name = "Allowed"
+path = "{}"
+prefix = "kb-allowed"
+group = "notes"
+"#,
+                root.display().to_string().replace('\\', "\\\\")
+            );
+            KbConfig::parse_toml(&toml_cfg, Path::new("ctrl.toml")).unwrap()
+        };
+
+        // Control pair 1: `allow_passage_read` toggles reading of normal files.
+        let cfg_on = make_cfg(true);
+        let cfg_off = make_cfg(false);
+        assert!(cfg_on.read_passage(&normal_file, 1, Some(5)).is_ok());
+        let err_off = cfg_off.read_passage(&normal_file, 1, Some(5)).unwrap_err();
+        assert!(err_off.contains("allow_passage_read = false"));
+
+        // Control pair 2: built-in secret excludes CANNOT be weakened by `security.exclude = []`.
+        let src_ref = cfg_on.sources.first();
+        for name in built_in_targets {
+            let p = root.join(name);
+            assert!(
+                cfg_on.validate_read_path(&p).is_err(),
+                "built-in secret file {name} must stay blocked even with empty user exclude"
+            );
+            assert!(
+                cfg_on.is_hit_path_blocked(src_ref, name),
+                "search-hit firewall must also block built-in secret {name}"
+            );
+        }
+        assert!(!cfg_on.is_hit_path_blocked(src_ref, "readme.md"));
+
+        // Control pair 3 (Unix): symlink pointing outside root is blocked, while normal file passes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape_link = root.join("innocent.md");
+            symlink(&outside_secret, &escape_link).unwrap();
+            let err_link = cfg_on.validate_read_path(&escape_link).unwrap_err();
+            assert!(
+                err_link.contains("outside all configured"),
+                "symlink escaping source root must be blocked, got: {err_link}"
+            );
+            assert!(
+                cfg_on.read_passage(&escape_link, 1, Some(5)).is_err(),
+                "read_passage must fail closed on escaping symlink"
+            );
+        }
+
+        drop(fs::remove_dir_all(&tmp));
+    }
 }
