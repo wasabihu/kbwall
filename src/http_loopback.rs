@@ -336,15 +336,15 @@ impl ReadOnlyHttpClient {
             )
         };
 
-        stream
-            .write_all(req_head.as_bytes())
-            .and_then(|()| {
-                if let Some(payload) = body {
-                    stream.write_all(payload)
-                } else {
-                    Ok(())
-                }
-            })
+        let write_result = if let Some(payload) = body {
+            let mut req_bytes = Vec::with_capacity(req_head.len().saturating_add(payload.len()));
+            req_bytes.extend_from_slice(req_head.as_bytes());
+            req_bytes.extend_from_slice(payload);
+            stream.write_all(&req_bytes)
+        } else {
+            stream.write_all(req_head.as_bytes())
+        };
+        write_result
             .and_then(|()| stream.flush())
             .map_err(|e| HttpStatusError {
                 status: 0,
@@ -543,9 +543,40 @@ fn read_chunked_body<R: BufRead>(
 }
 
 #[cfg(test)]
+pub(crate) fn drain_http_request(stream: &mut TcpStream) -> Vec<u8> {
+    let mut reader = BufReader::new(stream);
+    let mut raw = Vec::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.trim().parse::<usize>() {
+                    content_length = len;
+                }
+            }
+        }
+        raw.extend_from_slice(line.as_bytes());
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    if content_length > 0 {
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        raw.extend_from_slice(&body);
+    }
+    raw
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
     use std::thread;
 
     #[test]
@@ -581,17 +612,20 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 1024];
-            drop(sock.read(&mut req_buf));
+            drop(drain_http_request(&mut sock));
             let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
             sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            drop(sock.shutdown(Shutdown::Write));
 
             // Second connection: truncated chunked stream (missing terminating 0 chunk).
             let (mut sock2, _) = listener.accept().unwrap();
-            drop(sock2.read(&mut req_buf));
+            drop(drain_http_request(&mut sock2));
             sock2
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")
                 .unwrap();
+            sock2.flush().unwrap();
+            drop(sock2.shutdown(Shutdown::Write));
         });
 
         let ep = LoopbackEndpoint::parse(&format!("http://127.0.0.1:{port}"), false).unwrap();

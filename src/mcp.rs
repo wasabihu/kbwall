@@ -629,8 +629,7 @@ group = "notes"
 
     #[test]
     fn kb_search_mcp_emits_canonical_xerj_evidence_uri_over_loopback() {
-        use std::io::Read as _;
-        use std::net::TcpListener;
+        use std::net::{Shutdown, TcpListener};
         use std::thread;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -668,13 +667,19 @@ group = "notes"
 
         let srv = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 4096];
-            drop(sock.read(&mut req_buf));
+            let req = crate::http_loopback::drain_http_request(&mut sock);
+            assert!(
+                req.starts_with(b"POST /kb-notes-*/_search"),
+                "unexpected request: {}",
+                String::from_utf8_lossy(&req)
+            );
             let http = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mock_resp}",
                 mock_resp.len()
             );
             sock.write_all(http.as_bytes()).unwrap();
+            sock.flush().unwrap();
+            drop(sock.shutdown(Shutdown::Write));
         });
 
         let cfg = KbConfig::parse_toml(
@@ -714,7 +719,8 @@ group = "notes"
 
         assert_eq!(
             resp.pointer("/result/isError").and_then(Value::as_bool),
-            Some(false)
+            Some(false),
+            "unexpected error response: {resp}"
         );
         let text = resp
             .pointer("/result/content/0/text")
