@@ -5,8 +5,9 @@
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-22c55e.svg)](Cargo.toml)
 [![Zero TLS / Air-Gapped](https://img.shields.io/badge/network-loopback%20only-0ea5e9.svg)](SECURITY.md)
 [![wasabihu/kbwall MCP server](https://glama.ai/mcp/servers/wasabihu/kbwall/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/kbwall)
+[![Install in VS Code](https://img.shields.io/badge/VS%20Code-Install%20MCP-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=kbwall&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22kbwall%22%2C%22args%22%3A%5B%22mcp%22%5D%7D)
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Security Model](SECURITY.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
 
 **An air-gapped, read-only Rust MCP firewall for [`xerj`](https://github.com/xerj-org/xerj) and Elasticsearch-compatible local knowledge bases — ~1 MB single binary, zero Tokio, zero TLS, multilingual out of the box with offline CJK enhancement.**
 

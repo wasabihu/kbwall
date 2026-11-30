@@ -1,0 +1,13 @@
+{
+  "name": "kbwall",
+  "version": "0.2.0",
+  "description": "Air-gapped, compile-time read-only Rust MCP firewall for local XERJ and Elasticsearch-compatible knowledge bases.",
+  "author": {
+    "name": "Wasabi",
+    "url": "https://github.com/wasabihu"
+  },
+  "homepage": "https://github.com/wasabihu/kbwall",
+  "repository": "https://github.com/wasabihu/kbwall",
+  "license": "MIT",
+  "mcpServers": "./.mcp.json"
+}

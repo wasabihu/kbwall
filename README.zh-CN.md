@@ -5,8 +5,9 @@
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-22c55e.svg)](Cargo.toml)
 [![Zero TLS / Air-Gapped](https://img.shields.io/badge/network-loopback%20only-0ea5e9.svg)](SECURITY.md)
 [![wasabihu/kbwall MCP server](https://glama.ai/mcp/servers/wasabihu/kbwall/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/kbwall)
+[![Install in VS Code](https://img.shields.io/badge/VS%20Code-Install%20MCP-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=kbwall&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22kbwall%22%2C%22args%22%3A%5B%22mcp%22%5D%7D)
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [安全模型](SECURITY.md) · [技术博客](https://wasabihu.github.io/blog/)
 
 **面向 [`xerj`](https://github.com/xerj-org/xerj) 与 Elasticsearch 兼容本地知识库的架构级断网、纯只读 Rust MCP 防火墙 —— 约 1 MB 单二进制、零 Tokio、零 TLS、全语种开箱即用，内置全字库离线中文增强。**
 

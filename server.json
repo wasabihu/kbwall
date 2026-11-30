@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.wasabihu/kbwall",
+  "title": "kbwall — Air-Gapped Read-Only Rust MCP Firewall",
+  "description": "Air-gapped, read-only ~1 MB Rust MCP firewall for XERJ & ES-compatible local KBs with xerj:// evidence URIs.",
+  "version": "0.2.0",
+  "websiteUrl": "https://github.com/wasabihu/kbwall",
+  "repository": {
+    "url": "https://github.com/wasabihu/kbwall",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/wasabihu/kbwall:0.2.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

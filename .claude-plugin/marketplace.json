@@ -1,0 +1,41 @@
+{
+  "name": "kbwall",
+  "owner": {
+    "name": "Wasabi",
+    "url": "https://github.com/wasabihu"
+  },
+  "description": "Air-gapped, compile-time read-only Rust MCP firewall for local XERJ and Elasticsearch-compatible knowledge bases.",
+  "plugins": [
+    {
+      "name": "kbwall",
+      "displayName": "kbwall",
+      "source": "./",
+      "description": "Strictly read-only ~1 MB Rust MCP firewall with zero TLS, secret confinement, offline CJK enhancement, and canonical xerj:// evidence URIs.",
+      "version": "0.2.0",
+      "author": {
+        "name": "Wasabi",
+        "url": "https://github.com/wasabihu"
+      },
+      "homepage": "https://github.com/wasabihu/kbwall",
+      "repository": "https://github.com/wasabihu/kbwall",
+      "license": "MIT",
+      "category": "search",
+      "keywords": [
+        "mcp",
+        "rust",
+        "search",
+        "rag",
+        "xerj",
+        "security",
+        "read-only"
+      ],
+      "tags": [
+        "mcp",
+        "rust",
+        "search",
+        "rag",
+        "security"
+      ]
+    }
+  ]
+}

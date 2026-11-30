@@ -1,0 +1,11 @@
+{
+  "name": "kbwall",
+  "version": "0.2.0",
+  "description": "Air-gapped, read-only ~1 MB Rust MCP firewall for XERJ & Elasticsearch-compatible local knowledge bases — zero Tokio, zero TLS, offline CJK enhancement, canonical xerj:// evidence URIs.",
+  "mcpServers": {
+    "kbwall": {
+      "command": "kbwall",
+      "args": ["mcp"]
+    }
+  }
+}

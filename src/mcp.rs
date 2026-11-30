@@ -68,12 +68,26 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     }
                 },
                 "required": ["query"]
+            },
+            "annotations": {
+                "title": "Search local knowledge bases",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }),
         json!({
             "name": "kb_status",
             "description": "Check local search engine health, configured knowledge base keys, domain groups, local folder paths, and indexed passage counts (read-only).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": {
+                "title": "Inspect local knowledge base status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
         }),
     ];
 
@@ -92,6 +106,13 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     "end_line": { "type": "integer", "description": "1-based inclusive end line (clamped to security.max_read_lines)" }
                 },
                 "required": ["path"]
+            },
+            "annotations": {
+                "title": "Read bounded lines from an indexed file",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }));
     }
@@ -501,14 +522,32 @@ group = "notes"
             &client,
         )
         .unwrap();
-        let names: Vec<&str> = list
+        let tools_arr = list
             .pointer("/result/tools")
             .and_then(Value::as_array)
-            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = tools_arr
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, vec!["kb_search", "kb_status", "kb_read"]);
+        for tool in tools_arr {
+            assert_eq!(
+                tool.pointer("/annotations/readOnlyHint")
+                    .and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                tool.pointer("/annotations/destructiveHint")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                tool.pointer("/annotations/openWorldHint")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
+        }
         assert!(!names.contains(&"xerj_field_report"));
         assert!(!names.contains(&"kb_delete"));
 
