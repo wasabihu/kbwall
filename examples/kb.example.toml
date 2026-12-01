@@ -54,3 +54,13 @@ path = "~/Documents/AKReport/output"
 prefix = "kb-filings"
 group = "research"
 default_included = true
+
+# Codebases (group = "code" automatically passes `--code-analyzer code` to `xerj autoindex`;
+# set `code_analyzer = "code"` or `"standard"` on any source to override explicitly).
+# [[sources]]
+# key = "my_repo"
+# name = "Main Repository"
+# path = "~/Documents/my-repo"
+# prefix = "kb-myrepo"
+# group = "code"
+# default_included = true

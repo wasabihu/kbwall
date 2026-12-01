@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,6 +134,66 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CommandOutco
     })
 }
 
+pub(crate) fn collect_excludes(cfg: &KbConfig, src: &SourceConfig) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(cfg.global_excludes.len() + src.exclude.len());
+    let mut excludes = Vec::with_capacity(cfg.global_excludes.len() + src.exclude.len());
+    for pat in cfg.global_excludes.iter().chain(src.exclude.iter()) {
+        if seen.insert(pat.as_str()) {
+            excludes.push(pat.clone());
+        }
+    }
+    excludes
+}
+
+/// Build the `xerj autoindex` child command for a single configured source.
+///
+/// Security & indexing invariants:
+/// - Always passes `--disable-feedback` AND explicitly sets `XERJ_DISABLE_FEEDBACK=true`
+///   in the child process environment (overriding any parent value).
+/// - Passes `--code-analyzer code` ONLY for code-bearing sources (`src.uses_code_analyzer()`),
+///   leaving pure-doc sources unchanged.
+pub(crate) fn build_autoindex_command(
+    binary: &Path,
+    canonical_path: &Path,
+    engine_url: &str,
+    src: &SourceConfig,
+    excludes: &[String],
+    dry_run: bool,
+    fresh: bool,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("autoindex")
+        .arg(canonical_path)
+        .arg("--url")
+        .arg(engine_url)
+        .arg("--prefix")
+        .arg(&src.prefix)
+        .arg("--no-graph")
+        .arg("--quiet")
+        .arg("--yes")
+        .arg("--disable-feedback")
+        .env("XERJ_DISABLE_FEEDBACK", "true");
+    if src.uses_code_analyzer() {
+        cmd.arg("--code-analyzer").arg("code");
+    }
+    if let Some(ref plan) = src.plan {
+        cmd.arg("--plan").arg(plan);
+    }
+    if let Some(mb) = src.max_file_mb {
+        cmd.arg("--max-file-mb").arg(mb.to_string());
+    }
+    for pat in excludes {
+        cmd.arg("--exclude").arg(pat);
+    }
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    if fresh {
+        cmd.arg("--fresh");
+    }
+    cmd
+}
+
 pub(crate) fn sync_source(
     cfg: &KbConfig,
     client: &ReadOnlyHttpClient,
@@ -182,43 +242,18 @@ pub(crate) fn sync_source(
         });
     }
 
-    let mut seen = HashSet::new();
-    let mut excludes = Vec::new();
-    for pat in cfg.global_excludes.iter().chain(src.exclude.iter()) {
-        if seen.insert(pat.clone()) {
-            excludes.push(pat.clone());
-        }
-    }
-
+    let excludes = collect_excludes(cfg, src);
     let timeout = Duration::from_secs(src.sync_timeout_secs);
     let run_once = |fresh: bool| -> Result<CommandOutcome, String> {
-        let mut cmd = Command::new(&binary);
-        cmd.arg("autoindex")
-            .arg(&canonical_path)
-            .arg("--url")
-            .arg(client.url())
-            .arg("--prefix")
-            .arg(&src.prefix)
-            .arg("--no-graph")
-            .arg("--quiet")
-            .arg("--yes")
-            .arg("--disable-feedback")
-            .env("XERJ_DISABLE_FEEDBACK", "true");
-        if let Some(ref plan) = src.plan {
-            cmd.arg("--plan").arg(plan);
-        }
-        if let Some(mb) = src.max_file_mb {
-            cmd.arg("--max-file-mb").arg(mb.to_string());
-        }
-        for pat in &excludes {
-            cmd.arg("--exclude").arg(pat);
-        }
-        if dry_run {
-            cmd.arg("--dry-run");
-        }
-        if fresh {
-            cmd.arg("--fresh");
-        }
+        let mut cmd = build_autoindex_command(
+            &binary,
+            &canonical_path,
+            client.url(),
+            src,
+            &excludes,
+            dry_run,
+            fresh,
+        );
         run_with_timeout(&mut cmd, timeout)
     };
 
@@ -286,6 +321,7 @@ pub(crate) fn sync_source(
         "name": src.name,
         "prefix": src.prefix,
         "group": src.group,
+        "code_analyzer": if src.uses_code_analyzer() { "code" } else { "standard" },
         "exit_code": outcome.code,
         "reason": done.get("reason").cloned().unwrap_or_default(),
         "summary": done,
@@ -357,6 +393,168 @@ pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
             vocab_path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
         if fs::write(&tmp_path, encoded).is_ok() && fs::rename(&tmp_path, vocab_path).is_err() {
             drop(fs::remove_file(&tmp_path));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn sample_sync_cfg() -> KbConfig {
+        KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "notes"
+name = "Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "notes"
+
+[[sources]]
+key = "filings"
+name = "Filings"
+path = "/tmp"
+prefix = "kb-filings"
+group = "research"
+
+[[sources]]
+key = "rust_repo"
+name = "Rust Repo"
+path = "/tmp"
+prefix = "kb-rust"
+group = "code"
+
+[[sources]]
+key = "code_sub"
+name = "Code Sub"
+path = "/tmp"
+prefix = "kb-codesub"
+group = "code-backend"
+
+[[sources]]
+key = "doc_with_code_analyzer"
+name = "Doc Opt In"
+path = "/tmp"
+prefix = "kb-optin"
+group = "general"
+code_analyzer = "code"
+
+[[sources]]
+key = "code_with_standard"
+name = "Code Opt Out"
+path = "/tmp"
+prefix = "kb-optout"
+group = "code"
+code_analyzer = "standard"
+
+[[sources]]
+key = "plan_code_docs"
+name = "Plan Code Docs"
+path = "/tmp"
+prefix = "kb-plancode"
+group = "general"
+plan = "code-and-docs"
+"#,
+            Path::new("sync_test.toml"),
+        )
+        .unwrap()
+    }
+
+    fn cmd_args_vec(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn has_code_analyzer_code(args: &[String]) -> bool {
+        args.windows(2).any(|w| {
+            w.first().map(String::as_str) == Some("--code-analyzer")
+                && w.get(1).map(String::as_str) == Some("code")
+        })
+    }
+
+    fn assert_feedback_strictly_disabled(cmd: &Command) {
+        let args = cmd_args_vec(cmd);
+        assert!(
+            args.iter().any(|a| a == "--disable-feedback"),
+            "missing --disable-feedback flag in args: {args:?}"
+        );
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.contains(&(
+                OsStr::new("XERJ_DISABLE_FEEDBACK"),
+                Some(OsStr::new("true"))
+            )),
+            "missing XERJ_DISABLE_FEEDBACK=true in child env: {envs:?}"
+        );
+    }
+
+    #[test]
+    fn code_bearing_sources_get_code_analyzer_and_pure_docs_do_not() {
+        let cfg = sample_sync_cfg();
+        let bin = Path::new("/usr/local/bin/xerj");
+        let dir = Path::new("/tmp");
+        let by_key = |k: &str| cfg.sources.iter().find(|s| s.key == k).unwrap();
+
+        // Positive cases: code-bearing sources MUST receive `--code-analyzer code`.
+        for key in [
+            "rust_repo",
+            "code_sub",
+            "doc_with_code_analyzer",
+            "plan_code_docs",
+        ] {
+            let src = by_key(key);
+            let excludes = collect_excludes(&cfg, src);
+            for (dry_run, fresh) in [(false, false), (true, false), (false, true)] {
+                let cmd = build_autoindex_command(
+                    bin,
+                    dir,
+                    "http://127.0.0.1:9200",
+                    src,
+                    &excludes,
+                    dry_run,
+                    fresh,
+                );
+                let args = cmd_args_vec(&cmd);
+                assert!(
+                    has_code_analyzer_code(&args),
+                    "code-bearing source '{key}' (dry_run={dry_run}, fresh={fresh}) must pass --code-analyzer code, got: {args:?}"
+                );
+                assert_feedback_strictly_disabled(&cmd);
+                if dry_run {
+                    assert!(args.iter().any(|a| a == "--dry-run"));
+                }
+                if fresh {
+                    assert!(args.iter().any(|a| a == "--fresh"));
+                }
+            }
+        }
+
+        // Negative controls: pure-doc sources and explicit `code_analyzer = "standard"` opt-out
+        // MUST NOT receive `--code-analyzer`, while STILL strictly disabling feedback.
+        for key in ["notes", "filings", "code_with_standard"] {
+            let src = by_key(key);
+            let excludes = collect_excludes(&cfg, src);
+            let cmd = build_autoindex_command(
+                bin,
+                dir,
+                "http://127.0.0.1:9200",
+                src,
+                &excludes,
+                false,
+                false,
+            );
+            let args = cmd_args_vec(&cmd);
+            assert!(
+                !args.iter().any(|a| a == "--code-analyzer"),
+                "non-code/opt-out source '{key}' must NOT pass --code-analyzer, got: {args:?}"
+            );
+            assert_feedback_strictly_disabled(&cmd);
         }
     }
 }

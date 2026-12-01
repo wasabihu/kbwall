@@ -8,7 +8,10 @@ mod sync;
 
 use config::{default_config_path, expand_tilde, KbConfig};
 use http_loopback::ReadOnlyHttpClient;
-use query::{execute_search, fetch_status, format_search_text, format_status_text, SearchRequest};
+use query::{
+    execute_search, fetch_status, format_search_text, format_status_text, search_response_to_json,
+    SearchRequest,
+};
 use serde_json::json;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -147,42 +150,7 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
     ) {
         Ok(resp) => {
             if as_json {
-                let hits_json: Vec<_> = resp
-                    .hits
-                    .iter()
-                    .map(|h| {
-                        json!({
-                            "index": h.index,
-                            "doc_id": h.doc_id,
-                            "cite": h.cite,
-                            "target": h.target_key,
-                            "target_name": h.target_name,
-                            "group": h.group,
-                            "format": h.format,
-                            "path": h.rel_path,
-                            "abs_path": h.abs_path,
-                            "title": h.title,
-                            "lines": h.lines,
-                            "page": h.page,
-                            "pdf_pages_total": h.pdf_pages_total,
-                            "score": h.score,
-                            "snippet": h.snippet,
-                        })
-                    })
-                    .collect();
-                let payload = json!({
-                    "ok": true,
-                    "query": resp.query,
-                    "scope": resp.scope,
-                    "group": resp.group,
-                    "mode_used": resp.mode_used,
-                    "took_ms": resp.took_ms,
-                    "total": resp.total,
-                    "fuzzy_used": resp.fuzzy_used,
-                    "anchor_relaxed": resp.anchor_relaxed,
-                    "pinyin_corrections": resp.pinyin_corrections.iter().map(|c| json!({"from": c.from, "to": c.to})).collect::<Vec<_>>(),
-                    "hits": hits_json,
-                });
+                let payload = search_response_to_json(&resp);
                 if let Ok(s) = serde_json::to_string_pretty(&payload) {
                     println!("{s}");
                 }

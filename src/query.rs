@@ -1,7 +1,7 @@
 use crate::cjk::{
     cjk_variants, contains_cjk, extract_clause_groups, is_cjk_ideograph, PinyinCorrection,
 };
-use crate::config::{KbConfig, SourceConfig};
+use crate::config::{path_matches_glob, KbConfig, SourceConfig, BUILTIN_SECRET_EXCLUDES};
 use crate::http_loopback::ReadOnlyHttpClient;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -83,6 +83,13 @@ pub(crate) struct SearchHit {
     pub(crate) snippet: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ZeroHitsDiagnostic {
+    pub(crate) reason: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) suggested_prefixes: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SearchResponse {
     pub(crate) query: String,
@@ -95,6 +102,7 @@ pub(crate) struct SearchResponse {
     pub(crate) anchor_relaxed: bool,
     pub(crate) pinyin_corrections: Vec<PinyinCorrection>,
     pub(crate) hits: Vec<SearchHit>,
+    pub(crate) zero_hits_reason: Option<ZeroHitsDiagnostic>,
 }
 
 #[derive(Debug, Clone)]
@@ -1178,6 +1186,876 @@ fn normalize_hits(raw_resp: &Value, cfg: &KbConfig, max_chars: usize) -> Vec<Sea
     out
 }
 
+const MAX_ZERO_HITS_REASON_CHARS: usize = 64;
+const MAX_ZERO_HITS_DETAIL_CHARS: usize = 360;
+const MAX_SUGGESTED_PREFIXES: usize = 5;
+
+const SECRET_KV_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "secret",
+    "secret_key",
+    "access_key",
+    "private_key",
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "client_secret",
+    "session_key",
+    "cookie",
+    "authorization",
+    "x-api-key",
+    "database_url",
+];
+
+const NON_INDEX_FOLLOW_WORDS: &[&str] = &[
+    "a", "an", "the", "this", "that", "these", "those", "any", "each", "your", "our", "no", "none",
+    "every", "all", "some", "one", "index", "indices", "prefix", "prefixes",
+];
+
+const BENIGN_HYPHEN_WORDS: &[&str] = &[
+    "read-only",
+    "full-text",
+    "case-insensitive",
+    "case-sensitive",
+    "zero-hit",
+    "zero-hits",
+    "non-empty",
+    "non-zero",
+    "in-memory",
+    "multi-word",
+    "built-in",
+    "meaning-based",
+    "single-node",
+    "real-time",
+];
+
+fn normalize_single_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(512));
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+fn trim_token_wrappers(tok: &str) -> &str {
+    tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            '[' | ']' | '`' | '"' | '\'' | '(' | ')' | ',' | '.' | ';' | ':' | '—' | '–'
+        ) || c.is_whitespace()
+    })
+}
+
+fn is_known_zero_hits_code(s: &str) -> bool {
+    matches!(
+        s,
+        "no_index"
+            | "no_match"
+            | "empty_index"
+            | "unknown_field"
+            | "unknown_value"
+            | "zero_hits"
+            | "filter_mismatch"
+    )
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    if s.len() < prefix_lower.len() || !s.is_char_boundary(prefix_lower.len()) {
+        return None;
+    }
+    let (head, tail) = s.split_at(prefix_lower.len());
+    head.eq_ignore_ascii_case(prefix_lower).then_some(tail)
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let hay_bytes = haystack.as_bytes();
+    let needle_bytes = needle_lower.as_bytes();
+    let limit = hay_bytes.len() - needle_bytes.len();
+    for start in 0..=limit {
+        if haystack.is_char_boundary(start)
+            && hay_bytes
+                .get(start..start + needle_bytes.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(needle_bytes))
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
+fn is_secret_kv_key(raw_key: &str) -> bool {
+    let key = raw_key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    SECRET_KV_KEYS.iter().any(|&k| {
+        key == k
+            || key
+                .strip_suffix(k)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn token_looks_like_secret(raw_tok: &str) -> bool {
+    let tok = trim_token_wrappers(raw_tok);
+    if tok.is_empty() {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+
+    // Known credential/API token prefixes.
+    let known_prefix = (lower.starts_with("sk-") && tok.len() >= 12)
+        || lower.starts_with("sk_live_")
+        || lower.starts_with("sk_test_")
+        || lower.starts_with("pk_live_")
+        || lower.starts_with("pk_test_")
+        || lower.starts_with("rk_live_")
+        || lower.starts_with("rk_test_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("ghu_")
+        || lower.starts_with("ghs_")
+        || lower.starts_with("ghr_")
+        || lower.starts_with("github_pat_")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("xoxp-")
+        || lower.starts_with("xoxa-")
+        || lower.starts_with("xoxr-")
+        || lower.starts_with("xoxs-")
+        || lower.starts_with("glpat-")
+        || lower.starts_with("sq0csp-")
+        || lower.starts_with("sq0atp-")
+        || (lower.starts_with("hf_") && tok.len() >= 12)
+        || (lower.starts_with("npm_") && tok.len() >= 12)
+        || (tok.starts_with("AIza") && tok.len() >= 20)
+        || ((tok.starts_with("AKIA") || tok.starts_with("ASIA"))
+            && tok.len() == 20
+            && tok
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        || (tok.starts_with("eyJ") && tok.contains(".eyJ"));
+    if known_prefix {
+        return true;
+    }
+
+    // Inline key=value or key:value credential assignments.
+    if let Some((k, v)) = tok.split_once('=') {
+        if is_secret_kv_key(k) && !trim_token_wrappers(v).is_empty() {
+            return true;
+        }
+    }
+    if let Some((k, v)) = tok.split_once(':') {
+        if is_secret_kv_key(k) && !trim_token_wrappers(v).is_empty() {
+            return true;
+        }
+    }
+
+    // URL with embedded credentials (scheme://user:pass@host).
+    if let Some((_, after_scheme)) = tok.split_once("://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+
+    // Match against kbwall's immutable built-in secret filename/path globs.
+    let norm = tok.replace('\\', "/");
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    BUILTIN_SECRET_EXCLUDES
+        .iter()
+        .any(|pat| path_matches_glob(&norm, file_name, pat))
+}
+
+fn contains_secret_like_pattern(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("-----begin ")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("127.0.0.1")
+        || lower.contains("localhost:")
+    {
+        return true;
+    }
+
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (idx, &w) in words.iter().enumerate() {
+        if token_looks_like_secret(w) {
+            return true;
+        }
+        // Catch sub-tokens separated by punctuation like `foo,sk-ant-1234567890`.
+        for sub in w.split([',', ';', '(', ')', '[', ']', '{', '}', '"', '\'', '`']) {
+            if !sub.is_empty() && token_looks_like_secret(sub) {
+                return true;
+            }
+        }
+        // Catch two-token auth headers (`Bearer <token>`, `Basic <token>`) and `key: <value>`.
+        let clean_lower = trim_token_wrappers(w).to_ascii_lowercase();
+        if let Some(&next) = words.get(idx + 1) {
+            let next_clean = trim_token_wrappers(next);
+            if matches!(clean_lower.as_str(), "bearer" | "basic")
+                && next_clean.len() >= 8
+                && next_clean.chars().any(|c| c.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+            if w.ends_with(':')
+                && is_secret_kv_key(w.trim_end_matches(':'))
+                && !next_clean.is_empty()
+            {
+                return true;
+            }
+            if next == "=" && is_secret_kv_key(w) {
+                if let Some(&val) = words.get(idx + 2) {
+                    if !trim_token_wrappers(val).is_empty() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn match_best_source_owner<'a>(
+    normalized: &str,
+    all_sources: &'a [SourceConfig],
+) -> Option<&'a SourceConfig> {
+    let mut best: Option<&SourceConfig> = None;
+    let mut best_len = 0usize;
+    for src in all_sources {
+        let matches = normalized == src.prefix
+            || normalized
+                .strip_prefix(&src.prefix)
+                .is_some_and(|rest| rest.starts_with('-'));
+        if matches && src.prefix.len() >= best_len {
+            best = Some(src);
+            best_len = src.prefix.len();
+        }
+    }
+    best
+}
+
+/// Fail-closed check: permits an index or prefix reference ONLY if its longest-matching owner
+/// across ALL configured sources belongs to the active query's `allowed_sources` and it carries
+/// no system/hidden/wildcard/secret markers.
+fn is_prefix_or_index_allowed(
+    cand: &str,
+    allowed_sources: &[&SourceConfig],
+    all_sources: &[SourceConfig],
+) -> bool {
+    let clean = trim_token_wrappers(cand);
+    if clean.is_empty()
+        || clean.starts_with('_')
+        || clean.starts_with('.')
+        || clean.eq_ignore_ascii_case("autoindex-catalog")
+        || clean.contains("..")
+        || clean
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '#') || c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let normalized = clean.strip_suffix("-*").unwrap_or(clean);
+    if normalized.is_empty()
+        || normalized.contains('*')
+        || normalized.contains('?')
+        || contains_secret_like_pattern(normalized)
+    {
+        return false;
+    }
+    let Some(owner) = match_best_source_owner(normalized, all_sources) else {
+        return false;
+    };
+    allowed_sources
+        .iter()
+        .any(|allowed| allowed.key == owner.key)
+}
+
+/// Fail-closed check for a single index/prefix or comma-separated multi-prefix expression
+/// (such as XERJ's `p11-*,p02-*` on multi-source searches or `is empty (idx1, idx2)`).
+/// Returns `true` ONLY when the list is non-empty and EVERY entry passes `is_prefix_or_index_allowed`.
+fn is_index_expr_allowed(
+    expr: &str,
+    allowed_sources: &[&SourceConfig],
+    all_sources: &[SourceConfig],
+) -> bool {
+    let mut saw_any = false;
+    for part in expr.split(',') {
+        let trimmed = trim_token_wrappers(part);
+        if trimmed.is_empty() {
+            return false;
+        }
+        saw_any = true;
+        if !is_prefix_or_index_allowed(trimmed, allowed_sources, all_sources) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+fn push_allowed_suggestion(
+    out: &mut Vec<String>,
+    cand: &str,
+    strip_wildcard: bool,
+    allowed_sources: &[&SourceConfig],
+    all_sources: &[SourceConfig],
+) {
+    if out.len() >= MAX_SUGGESTED_PREFIXES {
+        return;
+    }
+    let clean = trim_token_wrappers(cand);
+    if !is_prefix_or_index_allowed(clean, allowed_sources, all_sources) {
+        return;
+    }
+    let final_tok = if strip_wildcard {
+        clean.strip_suffix("-*").unwrap_or(clean)
+    } else {
+        clean
+    };
+    if !final_tok.is_empty() && !out.iter().any(|existing| existing == final_tok) {
+        out.push(final_tok.to_string());
+    }
+}
+
+fn strip_sentence_from(text: &str, phrase_lower: &str) -> (String, Option<String>) {
+    let Some(start) = find_ascii_ci(text, phrase_lower) else {
+        return (text.to_string(), None);
+    };
+    let after_phrase = start + phrase_lower.len();
+    let tail = text.get(after_phrase..).unwrap_or("");
+    // Find sentence terminator (`. ` or `.` at end or `;`).
+    let mut rel_end = tail.len();
+    for (idx, ch) in tail.char_indices() {
+        if ch == ';' {
+            rel_end = idx;
+            break;
+        }
+        if ch == '.' {
+            let next_byte = idx + ch.len_utf8();
+            let at_boundary = tail
+                .get(next_byte..)
+                .is_none_or(|r| r.is_empty() || r.starts_with(' '));
+            if at_boundary {
+                rel_end = next_byte;
+                break;
+            }
+        }
+    }
+    let extracted = tail.get(..rel_end).unwrap_or("").trim().to_string();
+    let prefix = text.get(..start).unwrap_or("").trim_end();
+    let suffix = tail.get(rel_end..).unwrap_or("").trim_start();
+    let combined = match (prefix.is_empty(), suffix.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => suffix.to_string(),
+        (false, true) => prefix.to_string(),
+        (false, false) => format!("{prefix} {suffix}"),
+    };
+    (combined, Some(extracted))
+}
+
+fn has_disallowed_index_or_prefix_reference(
+    text: &str,
+    allowed_sources: &[&SourceConfig],
+    all_sources: &[SourceConfig],
+) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains(".xerj-")
+        || lower.contains("autoindex-catalog")
+        || lower.contains("/_cat/")
+        || lower.contains("/_search")
+    {
+        return true;
+    }
+
+    // 1) Any wildcard index pattern (`foo-*` or `a-*,b-*`) or hidden/system index token anywhere in text.
+    for raw_w in text.split_whitespace() {
+        let tok = trim_token_wrappers(raw_w);
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.ends_with("-*") && !is_index_expr_allowed(tok, allowed_sources, all_sources) {
+            return true;
+        }
+        if tok.starts_with("_system") || tok.starts_with(".xerj") {
+            return true;
+        }
+        // Check each comma-separated sub-token against every configured-but-disallowed source prefix.
+        let was_quoted = raw_w.starts_with(['`', '[', '"', '\'']);
+        for sub in tok.split(',') {
+            let sub_clean = trim_token_wrappers(sub);
+            if sub_clean.is_empty() {
+                continue;
+            }
+            if sub_clean.ends_with("-*")
+                && !is_prefix_or_index_allowed(sub_clean, allowed_sources, all_sources)
+            {
+                return true;
+            }
+            for src in all_sources {
+                if allowed_sources.iter().any(|a| a.key == src.key) {
+                    continue;
+                }
+                if sub_clean
+                    .strip_prefix(&src.prefix)
+                    .is_some_and(|rest| rest.starts_with('-'))
+                    && !is_prefix_or_index_allowed(sub_clean, allowed_sources, all_sources)
+                {
+                    return true;
+                }
+                let distinctive =
+                    src.prefix.len() >= 4 && (src.prefix.contains('-') || src.prefix.contains('_'));
+                if sub_clean == src.prefix && (distinctive || was_quoted) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2) Contextual phrases introducing index or prefix names.
+    let phrases = [
+        "no index matches ",
+        "no indices named ",
+        "indices under ",
+        "every index matching ",
+        "index matching ",
+        "with prefix ",
+        "prefix: ",
+        "prefix ",
+        "closest: ",
+        "closest prefix: ",
+        "closest_prefix: ",
+        "suggested prefix: ",
+        "suggested_prefix: ",
+        "closest ",
+        "in `",
+        "under `",
+        "index `",
+        "matching `",
+        "matches `",
+        "matches [",
+        "index [",
+        "is empty (",
+    ];
+    for phrase in phrases {
+        let mut cursor = 0usize;
+        while let Some(slice) = text.get(cursor..) {
+            let Some(rel) = find_ascii_ci(slice, phrase) else {
+                break;
+            };
+            let after = cursor + rel + phrase.len();
+            let rest = text.get(after..).unwrap_or("");
+            let extracted = if phrase.ends_with('`') {
+                rest.split('`').next().unwrap_or("")
+            } else if phrase.ends_with('[') {
+                rest.split(']').next().unwrap_or("")
+            } else if phrase.ends_with('(') {
+                rest.split(')').next().unwrap_or("")
+            } else {
+                rest.split_whitespace().next().unwrap_or("")
+            };
+            let cand = trim_token_wrappers(extracted);
+            if !cand.is_empty()
+                && !NON_INDEX_FOLLOW_WORDS
+                    .iter()
+                    .any(|w| cand.eq_ignore_ascii_case(w))
+                && !is_index_expr_allowed(cand, allowed_sources, all_sources)
+            {
+                return true;
+            }
+            cursor = after;
+        }
+    }
+
+    // 3) Bare hyphenated index name immediately after `in ` at punctuation/end boundary
+    //    (e.g. `no results in private-vault-docs.`).
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (idx, &w) in words.iter().enumerate() {
+        if w.eq_ignore_ascii_case("in") {
+            if let Some(&next) = words.get(idx + 1) {
+                let clean = trim_token_wrappers(next);
+                let ends_clause =
+                    idx + 2 == words.len() || next.ends_with(['.', ';', ',', ':', ')', ']', '`']);
+                let looks_like_index = clean.contains('-')
+                    && clean
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && !BENIGN_HYPHEN_WORDS
+                        .iter()
+                        .any(|b| clean.eq_ignore_ascii_case(b));
+                if ends_clause
+                    && looks_like_index
+                    && !is_index_expr_allowed(clean, allowed_sources, all_sources)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn sanitize_diagnostic_text(
+    raw: &str,
+    allowed_sources: &[&SourceConfig],
+    all_sources: &[SourceConfig],
+) -> (Option<String>, Vec<String>) {
+    let mut working = normalize_single_line(raw);
+    if working.is_empty() {
+        return (None, Vec::new());
+    }
+
+    let mut suggested = Vec::new();
+
+    // Strip node-wide index catalog dumps before clause inspection.
+    for drop_phrase in [
+        "indices on this node use these prefixes:",
+        "`get /_cat/indices",
+        "get /_cat/indices",
+    ] {
+        let (stripped, _) = strip_sentence_from(&working, drop_phrase);
+        working = stripped;
+    }
+
+    // Filter `Existing index name(s) close to that: a, b, c.` strictly through the allowlist.
+    let (after_close, close_list) =
+        strip_sentence_from(&working, "existing index name(s) close to that:");
+    working = after_close;
+    if let Some(list_str) = close_list {
+        for item in list_str.split(',') {
+            push_allowed_suggestion(&mut suggested, item, false, allowed_sources, all_sources);
+        }
+    }
+
+    // Split `;`-delimited clauses (XERJ `zero_hits.rs` format): strip node-wide prefix lists
+    // and filter `closest:` suggestions through the active query allowlist.
+    let mut kept_clauses = Vec::new();
+    for raw_clause in working.split(';') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let cl = clause.to_ascii_lowercase();
+        if cl.starts_with("prefixes on this node:")
+            || cl.starts_with("indices on this node:")
+            || cl.starts_with("node prefixes:")
+            || cl.starts_with("reindex with:")
+            || cl.contains("xerj autoindex")
+        {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ci(clause, "closest:")
+            .or_else(|| strip_prefix_ci(clause, "closest prefix:"))
+            .or_else(|| strip_prefix_ci(clause, "suggested prefix:"))
+            .or_else(|| strip_prefix_ci(clause, "suggested_prefix:"))
+            .or_else(|| strip_prefix_ci(clause, "try prefix:"))
+            .or_else(|| strip_prefix_ci(clause, "did you mean:"))
+        {
+            let before_paren = rest.split('(').next().unwrap_or(rest);
+            for item in before_paren.split(',') {
+                if let Some(first_tok) = item.split_whitespace().next() {
+                    push_allowed_suggestion(
+                        &mut suggested,
+                        first_tok,
+                        true,
+                        allowed_sources,
+                        all_sources,
+                    );
+                }
+            }
+            continue;
+        }
+        kept_clauses.push(clause);
+    }
+
+    let joined = kept_clauses.join("; ");
+    let cleaned = joined.trim();
+    if cleaned.is_empty() {
+        return (None, suggested);
+    }
+
+    // Fail-closed: drop the text if any surviving index/prefix reference is disallowed or any
+    // secret-like pattern remains.
+    if has_disallowed_index_or_prefix_reference(cleaned, allowed_sources, all_sources)
+        || contains_secret_like_pattern(cleaned)
+    {
+        return (None, suggested);
+    }
+
+    (
+        Some(truncate_chars(cleaned, MAX_ZERO_HITS_DETAIL_CHARS)),
+        suggested,
+    )
+}
+
+fn is_zero_hits_hint_entry(code: Option<&str>, reason: Option<&str>) -> bool {
+    if let Some(c) = code {
+        if c.eq_ignore_ascii_case("lexical_on_semantic_text") {
+            return false;
+        }
+        if is_known_zero_hits_code(&c.to_ascii_lowercase()) {
+            return true;
+        }
+        return false;
+    }
+    let Some(r) = reason else {
+        return false;
+    };
+    let lower = r.trim().to_ascii_lowercase();
+    lower.starts_with("no results")
+        || lower.starts_with("no index matches")
+        || lower.starts_with("no indices named")
+        || lower.starts_with("every index matching")
+        || lower.starts_with("indices under ")
+}
+
+/// Extract and fail-closed sanitize zero-hit diagnostic metadata from a `xerj` (`v1.0.0-rc.104+` /
+/// `rc.105`) search response.
+///
+/// Supports:
+/// - Top-level `zero_hits_reason` (string or defensive object) + `zero_hits_hint` (string),
+/// - HTTP `/_search` `_xerj.hints[]` zero-hit entries (`unknown_value`, `unknown_field`,
+///   `zero_hits`, missing-index hints with `candidates`).
+///
+/// Security invariant (Fail-Closed):
+/// - Never leaks unconfigured or out-of-scope index/prefix names (including node-wide prefix
+///   listings and `closest:` / `candidates` suggestions).
+/// - Never leaks secret-like tokens, credentials, URLs, or `BUILTIN_SECRET_EXCLUDES` paths.
+/// - Degrades cleanly to `None` on missing, malformed, or wrong-type JSON fields.
+pub(crate) fn extract_zero_hits_diagnostic(
+    raw_resp: &Value,
+    cfg: &KbConfig,
+    allowed_sources: &[&SourceConfig],
+) -> Option<ZeroHitsDiagnostic> {
+    let mut reason_code: Option<String> = None;
+    let mut detail_parts: Vec<String> = Vec::new();
+    let mut suggested_prefixes: Vec<String> = Vec::new();
+
+    let push_detail = |parts: &mut Vec<String>, text: String| {
+        if !text.is_empty() && !parts.iter().any(|existing| existing == &text) {
+            parts.push(text);
+        }
+    };
+
+    // 1) Top-level `zero_hits_reason` (verified rc.105 string code, plus defensive object handling).
+    match raw_resp.get("zero_hits_reason") {
+        Some(Value::String(s)) => {
+            let norm = normalize_single_line(s);
+            let norm_lower = norm.to_ascii_lowercase();
+            if is_known_zero_hits_code(&norm_lower) {
+                reason_code = Some(norm_lower);
+            } else if !norm.is_empty() {
+                let (sanitized, sugg) =
+                    sanitize_diagnostic_text(&norm, allowed_sources, &cfg.sources);
+                for p in sugg {
+                    push_allowed_suggestion(
+                        &mut suggested_prefixes,
+                        &p,
+                        true,
+                        allowed_sources,
+                        &cfg.sources,
+                    );
+                }
+                if let Some(clean) = sanitized {
+                    reason_code = Some(truncate_chars(&clean, MAX_ZERO_HITS_REASON_CHARS));
+                }
+            }
+        }
+        Some(Value::Object(obj)) => {
+            if let Some(code_str) = obj
+                .get("code")
+                .or_else(|| obj.get("reason"))
+                .and_then(Value::as_str)
+            {
+                let norm = normalize_single_line(code_str);
+                let norm_lower = norm.to_ascii_lowercase();
+                if is_known_zero_hits_code(&norm_lower) {
+                    reason_code = Some(norm_lower);
+                } else if !norm.is_empty() {
+                    let (sanitized, sugg) =
+                        sanitize_diagnostic_text(&norm, allowed_sources, &cfg.sources);
+                    for p in sugg {
+                        push_allowed_suggestion(
+                            &mut suggested_prefixes,
+                            &p,
+                            true,
+                            allowed_sources,
+                            &cfg.sources,
+                        );
+                    }
+                    if let Some(clean) = sanitized {
+                        reason_code = Some(truncate_chars(&clean, MAX_ZERO_HITS_REASON_CHARS));
+                    }
+                }
+            }
+            for detail_key in ["hint", "detail", "message"] {
+                if let Some(h) = obj.get(detail_key).and_then(Value::as_str) {
+                    let (sanitized, sugg) =
+                        sanitize_diagnostic_text(h, allowed_sources, &cfg.sources);
+                    for p in sugg {
+                        push_allowed_suggestion(
+                            &mut suggested_prefixes,
+                            &p,
+                            true,
+                            allowed_sources,
+                            &cfg.sources,
+                        );
+                    }
+                    if let Some(clean) = sanitized {
+                        push_detail(&mut detail_parts, clean);
+                    }
+                }
+            }
+            for prefix_key in ["closest_prefix", "suggested_prefix", "closest"] {
+                if let Some(p) = obj.get(prefix_key).and_then(Value::as_str) {
+                    push_allowed_suggestion(
+                        &mut suggested_prefixes,
+                        p,
+                        true,
+                        allowed_sources,
+                        &cfg.sources,
+                    );
+                }
+            }
+            for list_key in ["suggested_prefixes", "candidates", "prefixes"] {
+                if let Some(arr) = obj.get(list_key).and_then(Value::as_array) {
+                    for item in arr.iter().filter_map(Value::as_str) {
+                        push_allowed_suggestion(
+                            &mut suggested_prefixes,
+                            item,
+                            true,
+                            allowed_sources,
+                            &cfg.sources,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 2) Top-level `zero_hits_hint` (verified rc.105 companion string).
+    if let Some(hint_str) = raw_resp.get("zero_hits_hint").and_then(Value::as_str) {
+        let (sanitized, sugg) = sanitize_diagnostic_text(hint_str, allowed_sources, &cfg.sources);
+        for p in sugg {
+            push_allowed_suggestion(
+                &mut suggested_prefixes,
+                &p,
+                true,
+                allowed_sources,
+                &cfg.sources,
+            );
+        }
+        if let Some(clean) = sanitized {
+            push_detail(&mut detail_parts, clean);
+        }
+    }
+
+    // 3) Live HTTP `/_search` `_xerj.hints[]` array (verified rc.105 HTTP format).
+    if let Some(hints) = raw_resp.pointer("/_xerj/hints").and_then(Value::as_array) {
+        for hint in hints {
+            let Some(obj) = hint.as_object() else {
+                continue;
+            };
+            let code = obj.get("code").and_then(Value::as_str);
+            let reason = obj.get("reason").and_then(Value::as_str);
+            if !is_zero_hits_hint_entry(code, reason) {
+                continue;
+            }
+            let mut hint_had_sanitized_text = false;
+            if let Some(r_str) = reason {
+                let (sanitized, sugg) =
+                    sanitize_diagnostic_text(r_str, allowed_sources, &cfg.sources);
+                for p in sugg {
+                    push_allowed_suggestion(
+                        &mut suggested_prefixes,
+                        &p,
+                        true,
+                        allowed_sources,
+                        &cfg.sources,
+                    );
+                }
+                if let Some(clean) = sanitized {
+                    hint_had_sanitized_text = true;
+                    push_detail(&mut detail_parts, clean);
+                }
+            }
+            if let Some(cands) = obj.get("candidates").and_then(Value::as_array) {
+                for item in cands.iter().filter_map(Value::as_str) {
+                    push_allowed_suggestion(
+                        &mut suggested_prefixes,
+                        item,
+                        false,
+                        allowed_sources,
+                        &cfg.sources,
+                    );
+                }
+            }
+            // Only adopt the hint's code if the hint survived sanitization (or had allowed suggestions),
+            // so a hint targeting a disallowed index cannot leak even its code metadata.
+            if reason_code.is_none() && (hint_had_sanitized_text || !suggested_prefixes.is_empty())
+            {
+                if let Some(c) = code {
+                    let norm_code = normalize_single_line(c).to_ascii_lowercase();
+                    if is_known_zero_hits_code(&norm_code) {
+                        reason_code = Some(norm_code);
+                    }
+                } else {
+                    reason_code = Some("no_index".to_string());
+                }
+            }
+        }
+    }
+
+    let combined_detail = if detail_parts.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(
+            &detail_parts.join("; "),
+            MAX_ZERO_HITS_DETAIL_CHARS,
+        ))
+    };
+
+    if reason_code.is_none() && combined_detail.is_none() && suggested_prefixes.is_empty() {
+        return None;
+    }
+
+    let final_reason = reason_code.unwrap_or_else(|| "zero_hits".to_string());
+    Some(ZeroHitsDiagnostic {
+        reason: final_reason,
+        detail: combined_detail,
+        suggested_prefixes,
+    })
+}
+
 pub(crate) fn format_hit_location(hit: &SearchHit) -> String {
     let base = if hit.abs_path.is_empty() {
         &hit.rel_path
@@ -1231,6 +2109,7 @@ pub(crate) fn execute_search(
             anchor_relaxed: false,
             pinyin_corrections: Vec::new(),
             hits: Vec::new(),
+            zero_hits_reason: None,
         });
     }
 
@@ -1277,19 +2156,20 @@ pub(crate) fn execute_search(
         scope == "code" && (info.unicode_terms.len() + info.bigram_groups.len()) >= 2;
     let mut anchor_relaxed = false;
     let mut fuzzy_used = false;
+    let mut initial_raw_fallback: Option<Value> = None;
     if hits.is_empty()
         && ((scope != "code" && has_anchors && !info.bigram_groups.is_empty()) || code_multi_unit)
     {
         anchor_relaxed = true;
         fuzzy_used = has_fuzzy_eligible;
         if let Ok(r2) = run(active_mode, false, has_fuzzy_eligible) {
-            raw = r2;
+            initial_raw_fallback = Some(std::mem::replace(&mut raw, r2));
             hits = normalize_hits(&raw, cfg, req.max_chars);
         }
     } else if hits.is_empty() && has_fuzzy_eligible {
         fuzzy_used = true;
         if let Ok(r2) = run(active_mode, true, true) {
-            raw = r2;
+            initial_raw_fallback = Some(std::mem::replace(&mut raw, r2));
             hits = normalize_hits(&raw, cfg, req.max_chars);
         }
     }
@@ -1299,6 +2179,15 @@ pub(crate) fn execute_search(
         .pointer("/hits/total/value")
         .and_then(Value::as_u64)
         .unwrap_or(hits.len() as u64);
+    let zero_hits_reason = if hits.is_empty() && total == 0 {
+        extract_zero_hits_diagnostic(&raw, cfg, &sources).or_else(|| {
+            initial_raw_fallback
+                .as_ref()
+                .and_then(|r1| extract_zero_hits_diagnostic(r1, cfg, &sources))
+        })
+    } else {
+        None
+    };
 
     Ok(SearchResponse {
         query: q.to_string(),
@@ -1311,6 +2200,7 @@ pub(crate) fn execute_search(
         anchor_relaxed,
         pinyin_corrections: info.pinyin_corrections,
         hits,
+        zero_hits_reason,
     })
 }
 
@@ -1372,12 +2262,83 @@ pub(crate) fn fetch_status(cfg: &KbConfig, client: &ReadOnlyHttpClient) -> Engin
     }
 }
 
+pub(crate) fn search_response_to_json(resp: &SearchResponse) -> Value {
+    let hits_json: Vec<_> = resp
+        .hits
+        .iter()
+        .map(|h| {
+            json!({
+                "index": h.index,
+                "doc_id": h.doc_id,
+                "cite": h.cite,
+                "target": h.target_key,
+                "target_name": h.target_name,
+                "group": h.group,
+                "format": h.format,
+                "path": h.rel_path,
+                "abs_path": h.abs_path,
+                "title": h.title,
+                "lines": h.lines,
+                "page": h.page,
+                "pdf_pages_total": h.pdf_pages_total,
+                "score": h.score,
+                "snippet": h.snippet,
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "ok": true,
+        "query": resp.query,
+        "scope": resp.scope,
+        "group": resp.group,
+        "mode_used": resp.mode_used,
+        "took_ms": resp.took_ms,
+        "total": resp.total,
+        "fuzzy_used": resp.fuzzy_used,
+        "anchor_relaxed": resp.anchor_relaxed,
+        "pinyin_corrections": resp
+            .pinyin_corrections
+            .iter()
+            .map(|c| json!({"from": c.from, "to": c.to}))
+            .collect::<Vec<_>>(),
+        "hits": hits_json,
+    });
+    if let Some(ref diag) = resp.zero_hits_reason {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("zero_hits_reason".to_string(), json!(diag.reason));
+            if let Some(ref detail) = diag.detail {
+                obj.insert("zero_hits_hint".to_string(), json!(detail));
+            }
+            if !diag.suggested_prefixes.is_empty() {
+                obj.insert(
+                    "suggested_prefixes".to_string(),
+                    json!(diag.suggested_prefixes),
+                );
+            }
+        }
+    }
+    payload
+}
+
 pub(crate) fn format_search_text(resp: &SearchResponse) -> String {
     if resp.hits.is_empty() {
-        return format!(
+        let mut out = format!(
             "No matches found for '{}' (scope={}, group={}). Try broadening keywords or scope='all'.",
             resp.query, resp.scope, resp.group
         );
+        if let Some(ref diag) = resp.zero_hits_reason {
+            out.push_str("\nzero_hits_reason: ");
+            out.push_str(&diag.reason);
+            if let Some(ref detail) = diag.detail {
+                out.push_str(" — ");
+                out.push_str(detail);
+            }
+            if !diag.suggested_prefixes.is_empty() {
+                out.push_str("\nsuggested_prefixes: ");
+                out.push_str(&diag.suggested_prefixes.join(", "));
+            }
+        }
+        return out;
     }
     let mut notes = Vec::new();
     if !resp.pinyin_corrections.is_empty() {
@@ -1823,6 +2784,7 @@ group = "notes"
             anchor_relaxed: false,
             pinyin_corrections: Vec::new(),
             hits,
+            zero_hits_reason: None,
         });
         assert!(rendered.contains(&format!(
             "   cite: xerj://kb-docs-v1/abc123#b={second_start}-{second_end}&f=body"
@@ -1913,5 +2875,417 @@ group = "notes"
                 "_source must request '{required}'"
             );
         }
+    }
+
+    fn multi_source_firewall_config() -> KbConfig {
+        KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[query]
+enable_fuzzy_fallback = false
+
+[[sources]]
+key = "notes"
+name = "Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "notes"
+default_included = true
+
+[[sources]]
+key = "inbox"
+name = "Private Inbox"
+path = "/tmp"
+prefix = "kb-inbox"
+group = "inbox"
+default_included = false
+
+[[sources]]
+key = "pub_root"
+name = "Public Root"
+path = "/tmp"
+prefix = "kb"
+group = "notes"
+default_included = true
+
+[[sources]]
+key = "priv_nested"
+name = "Private Nested"
+path = "/tmp"
+prefix = "kb-private"
+group = "private"
+default_included = false
+"#,
+            Path::new("fw.toml"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn zero_hits_diagnostic_surfaces_verified_rc105_payloads_and_omits_non_zero_hits() {
+        let cfg = multi_source_firewall_config();
+        let allowed = resolve_prefixes(&cfg, Some("notes"), None, true).unwrap();
+
+        // 1) Verified live rc.105 HTTP `/_search` `_xerj.hints` (`unknown_value` + ignored `lexical_on_semantic_text`).
+        let live_http_raw = json!({
+            "_xerj": {
+                "hints": [
+                    {
+                        "code": "unknown_value",
+                        "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*`. Values seen in a sample of this index include: html, js, md, txt. For the complete set, aggregate on the field.",
+                        "try": {
+                            "request": "POST /kb-notes-*/_search",
+                            "body": { "query": { "term": { "ax_format": "html" } } }
+                        }
+                    },
+                    {
+                        "code": "lexical_on_semantic_text",
+                        "reason": "`text` is `semantic_text`, but this query scored it with BM25 over the analysed text."
+                    }
+                ]
+            },
+            "took": 5,
+            "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] }
+        });
+        let diag = extract_zero_hits_diagnostic(&live_http_raw, &cfg, &allowed).unwrap();
+        assert_eq!(diag.reason, "unknown_value");
+        let detail = diag.detail.as_deref().unwrap();
+        assert!(detail.contains("`ax_format` has no value `rs` in `kb-notes-*`"));
+        assert!(detail.contains("html, js, md, txt"));
+        // Advisory lexical hint must not clutter zero-hit reason.
+        assert!(!detail.contains("lexical_on_semantic_text"));
+        assert!(!detail.contains("semantic_text"));
+
+        // 2) Verified rc.105 top-level `zero_hits_reason: "no_match"` + `zero_hits_hint` + duplicate `_xerj.hints`.
+        let no_match_raw = json!({
+            "took": 1,
+            "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] },
+            "zero_hits_reason": "no_match",
+            "zero_hits_hint": "indices under kb-notes-* hold documents, but none matched; retry with a different spelling or a symbol name",
+            "_xerj": {
+                "hints": [
+                    {
+                        "code": "zero_hits",
+                        "reason": "indices under kb-notes-* hold documents, but none matched; retry with a different spelling or a symbol name"
+                    }
+                ]
+            }
+        });
+        let diag2 = extract_zero_hits_diagnostic(&no_match_raw, &cfg, &allowed).unwrap();
+        assert_eq!(diag2.reason, "no_match");
+        assert_eq!(
+            diag2.detail.as_deref(),
+            Some("indices under kb-notes-* hold documents, but none matched; retry with a different spelling or a symbol name")
+        );
+
+        // 3) Formatting surfaces zero_hits_reason on 0 hits, and omits it completely on non-zero hits.
+        let rendered_zero = format_search_text(&SearchResponse {
+            query: "foo".to_string(),
+            scope: "code".to_string(),
+            group: "all".to_string(),
+            mode_used: "bm25".to_string(),
+            took_ms: 5,
+            total: 0,
+            fuzzy_used: false,
+            anchor_relaxed: false,
+            pinyin_corrections: Vec::new(),
+            hits: Vec::new(),
+            zero_hits_reason: Some(diag),
+        });
+        assert!(rendered_zero.contains("zero_hits_reason: unknown_value"));
+        assert!(rendered_zero.contains("`ax_format` has no value `rs` in `kb-notes-*`"));
+
+        let rendered_nonzero = format_search_text(&SearchResponse {
+            query: "foo".to_string(),
+            scope: "docs".to_string(),
+            group: "all".to_string(),
+            mode_used: "bm25".to_string(),
+            took_ms: 2,
+            total: 1,
+            fuzzy_used: false,
+            anchor_relaxed: false,
+            pinyin_corrections: Vec::new(),
+            hits: vec![SearchHit {
+                index: "kb-notes-docs".to_string(),
+                doc_id: "1".to_string(),
+                cite: None,
+                target_key: "notes".to_string(),
+                target_name: "Notes".to_string(),
+                group: "notes".to_string(),
+                format: "md".to_string(),
+                rel_path: "a.md".to_string(),
+                abs_path: "/tmp/a.md".to_string(),
+                title: "A".to_string(),
+                lines: String::new(),
+                page: None,
+                pdf_pages_total: None,
+                score: 1.0,
+                snippet: "matched".to_string(),
+            }],
+            zero_hits_reason: None,
+        });
+        assert!(!rendered_nonzero.contains("zero_hits_reason"));
+    }
+
+    #[test]
+    fn zero_hits_diagnostic_degrades_gracefully_on_missing_or_malformed_json() {
+        let cfg = multi_source_firewall_config();
+        let allowed = resolve_prefixes(&cfg, Some("notes"), None, true).unwrap();
+
+        let malformed_payloads = [
+            json!({ "hits": { "total": { "value": 0 }, "hits": [] } }),
+            json!({ "zero_hits_reason": null, "zero_hits_hint": null }),
+            json!({ "zero_hits_reason": 12345, "zero_hits_hint": true }),
+            json!({ "zero_hits_reason": ["unexpected", "array"] }),
+            json!({ "zero_hits_reason": {} }),
+            json!({ "_xerj": "not-an-object" }),
+            json!({ "_xerj": { "hints": "not-an-array" } }),
+            json!({ "_xerj": { "hints": [null, 42, "str", { "code": 99, "reason": [] }] } }),
+            json!({ "zero_hits_reason": "   \n\t  ", "zero_hits_hint": "   " }),
+        ];
+
+        for payload in malformed_payloads {
+            assert_eq!(
+                extract_zero_hits_diagnostic(&payload, &cfg, &allowed),
+                None,
+                "malformed/empty payload should degrade cleanly to None: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_control_zero_hits_firewall_blocks_disallowed_prefixes_and_secrets() {
+        let cfg = multi_source_firewall_config();
+        let allowed_notes_only = resolve_prefixes(&cfg, Some("notes"), None, true).unwrap();
+        let allowed_with_inbox = resolve_prefixes(&cfg, None, None, true).unwrap();
+        let allowed_pub_root = resolve_prefixes(&cfg, Some("pub_root"), None, true).unwrap();
+
+        // Control pair 1: Verified rc.105 `no_index` node-wide prefix dump + `closest:` suggestion.
+        // Disallowed unconfigured prefixes (`secret-vault`, `wechat-wasabi`, `inbox`) and count `(34 more)`
+        // MUST be completely stripped, while an allowed `closest: kb-notes` passes through.
+        let leaky_disallowed_closest = json!({
+            "zero_hits_reason": "no_index",
+            "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, inbox, kb-notes, secret-vault, wechat-wasabi (34 more); closest: secret-vault (search it with prefix \"secret-vault\")"
+        });
+        let diag_blocked =
+            extract_zero_hits_diagnostic(&leaky_disallowed_closest, &cfg, &allowed_notes_only)
+                .unwrap();
+        assert_eq!(diag_blocked.reason, "no_index");
+        assert_eq!(diag_blocked.suggested_prefixes, Vec::<String>::new());
+        let detail_blocked = diag_blocked.detail.as_deref().unwrap();
+        assert!(detail_blocked.contains("kb-notes-*"));
+        for forbidden in ["aikb", "inbox", "secret-vault", "wechat-wasabi", "34 more"] {
+            assert!(
+                !detail_blocked.contains(forbidden),
+                "disallowed token '{forbidden}' leaked into detail: {detail_blocked}"
+            );
+        }
+
+        // Paired positive control: same payload structure, but `closest` is an ALLOWED prefix `kb-notes`.
+        let leaky_allowed_closest = json!({
+            "zero_hits_reason": "no_index",
+            "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, kb-notes, secret-vault (34 more); closest: kb-notes (search it with prefix \"kb-notes\")"
+        });
+        let diag_allowed =
+            extract_zero_hits_diagnostic(&leaky_allowed_closest, &cfg, &allowed_notes_only)
+                .unwrap();
+        assert_eq!(
+            diag_allowed.suggested_prefixes,
+            vec!["kb-notes".to_string()]
+        );
+        let detail_allowed = diag_allowed.detail.as_deref().unwrap();
+        assert!(!detail_allowed.contains("secret-vault"));
+        assert!(!detail_allowed.contains("aikb"));
+        assert!(!detail_allowed.contains("34 more"));
+
+        // Control pair 2: Configured-but-disallowed opt-in source (`kb-inbox`) MUST be blocked when
+        // active query targets `notes`, and ALLOWED when `kb-inbox` IS in active `allowed_sources`.
+        let opt_in_hint = json!({
+            "zero_hits_reason": "no_index",
+            "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; closest: kb-inbox (search it with prefix \"kb-inbox\")"
+        });
+        let blocked_inbox =
+            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_notes_only).unwrap();
+        assert!(
+            blocked_inbox.suggested_prefixes.is_empty(),
+            "opt-in kb-inbox must be filtered out when target=notes"
+        );
+        let allowed_inbox =
+            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_with_inbox).unwrap();
+        assert_eq!(
+            allowed_inbox.suggested_prefixes,
+            vec!["kb-inbox".to_string()],
+            "control: kb-inbox must pass when active query includes it"
+        );
+
+        // Control pair 3: Overlapping prefix shadowing — `kb` allowed, `kb-private` disallowed.
+        // Longest-prefix ownership MUST resolve `kb-private-docs` to `priv_nested` and block it,
+        // while `kb-docs` (owned by `pub_root`) passes!
+        let shadow_disallowed = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `rs` in `kb-private-docs`. Values seen in a sample of this index include: md."
+                }]
+            }
+        });
+        assert_eq!(
+            extract_zero_hits_diagnostic(&shadow_disallowed, &cfg, &allowed_pub_root),
+            None,
+            "overlapping disallowed prefix kb-private-docs must not bypass firewall via shorter prefix kb"
+        );
+        let shadow_allowed = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `rs` in `kb-docs`. Values seen in a sample of this index include: md."
+                }]
+            }
+        });
+        assert!(
+            extract_zero_hits_diagnostic(&shadow_allowed, &cfg, &allowed_pub_root).is_some(),
+            "control: kb-docs owned by allowed pub_root must pass"
+        );
+
+        // Control pair 4: Secret-like patterns in hints or reason MUST be dropped fail-closed,
+        // while benign sample values pass through.
+        // Build synthetic credential fixtures at runtime so static secret scanners stay clean.
+        let fake_sk = format!("{}-ant-api03-1234567890abcdef", "sk");
+        let fake_ghp = format!("{}_1234567890abcdefghijklmnop", "ghp");
+        let fake_aws = format!("{}IOSFODNN7EXAMPLE", "AKIA");
+        let secret_payloads = [
+            format!("no results: `body` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: {fake_sk}."),
+            "no results: `body` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: API_KEY=topsecret_value_99.".to_string(),
+            format!("no results: `body` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: {fake_ghp}."),
+            format!("no results: `body` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: {fake_aws}."),
+            "no results: `body` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig.".to_string(),
+            "no results: `ax_path` has no value `x` in `kb-notes-*`. Values seen in a sample of this index include: prod.env, server.key.".to_string(),
+            "no results: `body` has no value `x` in `kb-notes-*`. Contact http://127.0.0.1:9200/_cat/indices.".to_string(),
+        ];
+        for secret_reason in &secret_payloads {
+            let raw = json!({
+                "_xerj": {
+                    "hints": [{ "code": "unknown_value", "reason": secret_reason }]
+                }
+            });
+            assert_eq!(
+                extract_zero_hits_diagnostic(&raw, &cfg, &allowed_notes_only),
+                None,
+                "secret-bearing hint must be dropped fail-closed: {secret_reason}"
+            );
+        }
+
+        // Control pair 5: HTTP 404-style `_xerj.hints` with mixed allowed/disallowed `candidates`
+        // and node-wide prefix dump keeps ONLY allowed candidate.
+        let mixed_candidates = json!({
+            "_xerj": {
+                "hints": [{
+                    "reason": "no index matches [kb-notes-doc]. Existing index name(s) close to that: kb-notes-docs, aikb-docs, kb-inbox-docs. Indices on this node use these prefixes: aikb-*, inbox-*, kb-*. `GET /_cat/indices?v` lists every index that actually exists.",
+                    "candidates": ["kb-notes-docs", "aikb-docs", "kb-inbox-docs"]
+                }]
+            }
+        });
+        let diag_cand =
+            extract_zero_hits_diagnostic(&mixed_candidates, &cfg, &allowed_notes_only).unwrap();
+        assert_eq!(
+            diag_cand.suggested_prefixes,
+            vec!["kb-notes-docs".to_string()]
+        );
+        let detail_cand = diag_cand.detail.as_deref().unwrap_or("");
+        for forbidden in ["aikb", "inbox", "_cat/indices"] {
+            assert!(
+                !detail_cand.contains(forbidden),
+                "disallowed token '{forbidden}' leaked into detail: {detail_cand}"
+            );
+        }
+
+        // Control pair 6: Multi-prefix comma expression (verified live rc.105 `/p11-*,p02-*/_search`
+        // output) MUST pass when EVERY prefix is allowed, and fail closed if ANY prefix is disallowed.
+        let allowed_default_two = resolve_prefixes(&cfg, None, None, false).unwrap();
+        let multi_allowed = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*,kb-*`. Values seen in a sample of this index include: md, txt."
+                }]
+            }
+        });
+        let diag_multi_ok =
+            extract_zero_hits_diagnostic(&multi_allowed, &cfg, &allowed_default_two).unwrap();
+        assert_eq!(diag_multi_ok.reason, "unknown_value");
+        assert!(diag_multi_ok
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("`kb-notes-*,kb-*`"));
+
+        let multi_tainted_optin = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*,kb-inbox-*`. Values seen in a sample of this index include: md, txt."
+                }]
+            }
+        });
+        assert_eq!(
+            extract_zero_hits_diagnostic(&multi_tainted_optin, &cfg, &allowed_default_two),
+            None,
+            "multi-prefix expression containing disallowed opt-in kb-inbox-* must fail closed"
+        );
+
+        let multi_tainted_unconfigured = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*,secret-vault-*`. Values seen in a sample of this index include: md, txt."
+                }]
+            }
+        });
+        assert_eq!(
+            extract_zero_hits_diagnostic(&multi_tainted_unconfigured, &cfg, &allowed_default_two),
+            None,
+            "multi-prefix expression containing unconfigured secret-vault-* must fail closed"
+        );
+
+        // Control pair 7: JSON serializer includes zero_hits_reason on 0-hit diagnostic and omits on non-zero.
+        let json_with_diag = search_response_to_json(&SearchResponse {
+            query: "foo".to_string(),
+            scope: "code".to_string(),
+            group: "all".to_string(),
+            mode_used: "bm25".to_string(),
+            took_ms: 4,
+            total: 0,
+            fuzzy_used: false,
+            anchor_relaxed: false,
+            pinyin_corrections: Vec::new(),
+            hits: Vec::new(),
+            zero_hits_reason: Some(diag_multi_ok),
+        });
+        assert_eq!(
+            json_with_diag
+                .get("zero_hits_reason")
+                .and_then(Value::as_str),
+            Some("unknown_value")
+        );
+        assert!(json_with_diag.get("zero_hits_hint").is_some());
+
+        let json_without_diag = search_response_to_json(&SearchResponse {
+            query: "foo".to_string(),
+            scope: "docs".to_string(),
+            group: "all".to_string(),
+            mode_used: "bm25".to_string(),
+            took_ms: 2,
+            total: 1,
+            fuzzy_used: false,
+            anchor_relaxed: false,
+            pinyin_corrections: Vec::new(),
+            hits: Vec::new(),
+            zero_hits_reason: None,
+        });
+        assert!(json_without_diag.get("zero_hits_reason").is_none());
+        assert!(json_without_diag.get("zero_hits_hint").is_none());
+        assert!(json_without_diag.get("suggested_prefixes").is_none());
     }
 }

@@ -827,4 +827,191 @@ group = "notes"
 
         drop(fs::remove_dir_all(&tmp));
     }
+
+    #[test]
+    fn kb_search_mcp_e2e_surfaces_sanitized_zero_hits_reason_and_blocks_leaks() {
+        use std::net::{Shutdown, TcpListener};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 4 sequential mock HTTP responses over loopback:
+        // 1) 0-hit verified rc.105 payload with node-wide prefix leak + disallowed closest + allowed candidate
+        // 2) 0-hit verified live HTTP `_xerj.hints` `unknown_value` on allowed `kb-notes-*`
+        // 3) 0-hit payload tainted by secret token + malformed `zero_hits_reason`
+        // 4) non-zero hit response carrying `_xerj.hints` + bogus `zero_hits_reason` (must be omitted!)
+        let responses = vec![
+            json!({
+                "took": 1,
+                "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] },
+                "zero_hits_reason": "no_index",
+                "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, kb-inbox, kb-notes, secret-vault (19 more); closest: secret-vault (search it with prefix \"secret-vault\")",
+                "_xerj": {
+                    "hints": [{
+                        "code": "zero_hits",
+                        "reason": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, kb-inbox, kb-notes, secret-vault (19 more); closest: kb-notes (search it with prefix \"kb-notes\")",
+                        "candidates": ["kb-notes-docs", "kb-inbox-docs", "secret-vault-docs"]
+                    }]
+                }
+            })
+            .to_string(),
+            json!({
+                "_xerj": {
+                    "hints": [{
+                        "code": "unknown_value",
+                        "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*`. Values seen in a sample of this index include: md, txt. For the complete set, aggregate on the field."
+                    }]
+                },
+                "took": 2,
+                "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] }
+            })
+            .to_string(),
+            json!({
+                "took": 1,
+                "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] },
+                "zero_hits_reason": 99999,
+                "zero_hits_hint": format!(
+                    "no results in `kb-notes-*`; sample: {}-proj-SUPERSECRET1234567890, API_KEY=leaked",
+                    "sk"
+                )
+            })
+            .to_string(),
+            json!({
+                "_xerj": {
+                    "hints": [{
+                        "reason": "this response carried about 23000 bytes of `_source` across 1 hit(s)"
+                    }]
+                },
+                "zero_hits_reason": "no_match",
+                "took": 3,
+                "hits": {
+                    "total": { "value": 1, "relation": "eq" },
+                    "hits": [{
+                        "_index": "kb-notes-docs",
+                        "_id": "doc-1",
+                        "_score": 8.0,
+                        "_source": {
+                            "ax_path": "guide.md",
+                            "ax_format": "md",
+                            "title": "Guide",
+                            "body": "Valid hit text"
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+        ];
+
+        let srv = thread::spawn(move || {
+            for body in responses {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                assert!(
+                    req.starts_with(b"POST /kb-notes-*/_search"),
+                    "unexpected request: {}",
+                    String::from_utf8_lossy(&req)
+                );
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[query]
+enable_fuzzy_fallback = false
+
+[[sources]]
+key = "notes"
+name = "Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "notes"
+default_included = true
+
+[[sources]]
+key = "inbox"
+name = "Private Inbox"
+path = "/tmp"
+prefix = "kb-inbox"
+group = "inbox"
+default_included = false
+"#
+            ),
+            Path::new("e2e_zero.toml"),
+        )
+        .unwrap();
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+
+        let call_search = |id: u64, scope: &str| {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "kb_search",
+                        "arguments": { "query": "missingterm", "target": "notes", "scope": scope }
+                    }
+                }),
+                &cfg,
+                &client,
+            )
+            .unwrap();
+            assert_eq!(
+                resp.pointer("/result/isError").and_then(Value::as_bool),
+                Some(false),
+                "unexpected error response for id={id}: {resp}"
+            );
+            resp.pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string()
+        };
+
+        // Case 1: sanitized `no_index` + allowed suggestions only; zero disallowed prefix leakage.
+        let t1 = call_search(101, "docs");
+        assert!(t1.contains("zero_hits_reason: no_index"), "got:\n{t1}");
+        assert!(t1.contains("kb-notes"), "got:\n{t1}");
+        assert!(t1.contains("suggested_prefixes: kb-notes"), "got:\n{t1}");
+        for forbidden in ["aikb", "kb-inbox", "secret-vault", "19 more", "127.0.0.1"] {
+            assert!(
+                !t1.contains(forbidden),
+                "forbidden token '{forbidden}' leaked into MCP output:\n{t1}"
+            );
+        }
+
+        // Case 2: live HTTP `unknown_value` surfaces cleanly through MCP.
+        let t2 = call_search(102, "code");
+        assert!(t2.contains("zero_hits_reason: unknown_value"), "got:\n{t2}");
+        assert!(
+            t2.contains("`ax_format` has no value `rs` in `kb-notes-*`"),
+            "got:\n{t2}"
+        );
+
+        // Case 3: malformed `zero_hits_reason` + secret-bearing hint degrades cleanly with zero leak.
+        let t3 = call_search(103, "docs");
+        assert!(t3.contains("No matches found"), "got:\n{t3}");
+        assert!(!t3.contains("zero_hits_reason"), "got:\n{t3}");
+        assert!(!t3.contains("sk-proj-"), "got:\n{t3}");
+        assert!(!t3.contains("API_KEY"), "got:\n{t3}");
+
+        // Case 4: non-zero hit response completely omits `zero_hits_reason`.
+        let t4 = call_search(104, "docs");
+        assert!(t4.contains("Valid hit text"), "got:\n{t4}");
+        assert!(!t4.contains("zero_hits_reason"), "got:\n{t4}");
+        assert!(!t4.contains("23000 bytes"), "got:\n{t4}");
+
+        srv.join().unwrap();
+    }
 }

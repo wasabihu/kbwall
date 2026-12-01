@@ -114,6 +114,7 @@ struct RawSource {
     #[serde(default)]
     exclude: Vec<String>,
     plan: Option<String>,
+    code_analyzer: Option<String>,
     max_file_mb: Option<u32>,
     sync_timeout: Option<u64>,
 }
@@ -126,6 +127,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeAnalyzer {
+    Standard,
+    Code,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SourceConfig {
     pub(crate) key: String,
@@ -136,8 +143,55 @@ pub(crate) struct SourceConfig {
     pub(crate) default_included: bool,
     pub(crate) exclude: Vec<String>,
     pub(crate) plan: Option<String>,
+    pub(crate) code_analyzer: Option<CodeAnalyzer>,
     pub(crate) max_file_mb: Option<u32>,
     pub(crate) sync_timeout_secs: u64,
+}
+
+impl SourceConfig {
+    /// Whether `kbwall sync` should pass `--code-analyzer code` to `xerj autoindex`.
+    ///
+    /// Explicit per-source `code_analyzer` always wins (`"code"` opts in, `"standard"` opts out).
+    /// When omitted, only code-bearing sources (`group` in `code`/`codebase`/`codebases`/`code-*`/`code_*`
+    /// or a code-bearing `xerj autoindex --plan`) enable `--code-analyzer code`, leaving pure-doc
+    /// sources untouched.
+    pub(crate) fn uses_code_analyzer(&self) -> bool {
+        if let Some(explicit) = self.code_analyzer {
+            return explicit == CodeAnalyzer::Code;
+        }
+        if is_code_bearing_group(&self.group) {
+            return true;
+        }
+        self.plan.as_deref().is_some_and(is_code_bearing_plan)
+    }
+}
+
+fn is_code_bearing_group(group: &str) -> bool {
+    let lower = group.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "code" | "codebase" | "codebases")
+        || lower.starts_with("code-")
+        || lower.starts_with("code_")
+}
+
+fn is_code_bearing_plan(plan: &str) -> bool {
+    let lower = plan.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "code" | "code-only" | "code-and-docs" | "code-and-docs-no-vectors"
+    )
+}
+
+fn parse_code_analyzer(raw: Option<&str>) -> Result<Option<CodeAnalyzer>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "standard" => Ok(Some(CodeAnalyzer::Standard)),
+        "code" => Ok(Some(CodeAnalyzer::Code)),
+        _ => Err(format!(
+            "Invalid sources.code_analyzer '{val}': expected 'standard' or 'code'"
+        )),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -387,6 +441,7 @@ impl KbConfig {
                 Some(p) => Some(validate_cli_safe_arg(p, "sources.plan")?),
                 None => None,
             };
+            let code_analyzer = parse_code_analyzer(src.code_analyzer.as_deref())?;
             sources.push(SourceConfig {
                 key,
                 name: src.name.trim().to_string(),
@@ -396,6 +451,7 @@ impl KbConfig {
                 default_included: src.default_included,
                 exclude: src_excludes,
                 plan,
+                code_analyzer,
                 max_file_mb: src.max_file_mb,
                 sync_timeout_secs: src.sync_timeout.unwrap_or(300).clamp(10, 3600),
             });
@@ -922,6 +978,8 @@ prefix = "kb-notes"
 group = "notes"
 default_included = true
 exclude = ["drafts/private/**"]
+# Optional per-source analyzer override for `kbwall sync`:
+# code_analyzer = "code"      # default: auto-enabled for group = "code" (or code plans), standard for doc sources
 "#
 }
 
@@ -1129,5 +1187,83 @@ group = "notes"
         }
 
         drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn parses_code_analyzer_policy_and_rejects_invalid_values_fail_closed() {
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "doc_notes"
+name = "Doc Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "notes"
+
+[[sources]]
+key = "code_repo"
+name = "Code Repo"
+path = "/tmp"
+prefix = "kb-code"
+group = "code"
+
+[[sources]]
+key = "code_opt_out"
+name = "Code Opt Out"
+path = "/tmp"
+prefix = "kb-code-std"
+group = "code"
+code_analyzer = "standard"
+
+[[sources]]
+key = "mixed_opt_in"
+name = "Mixed Opt In"
+path = "/tmp"
+prefix = "kb-mixed"
+group = "research"
+code_analyzer = "code"
+
+[[sources]]
+key = "plan_code"
+name = "Plan Code"
+path = "/tmp"
+prefix = "kb-plan"
+group = "general"
+plan = "code-and-docs"
+"#,
+            Path::new("analyzer.toml"),
+        )
+        .unwrap();
+
+        let by_key = |k: &str| cfg.sources.iter().find(|s| s.key == k).unwrap();
+        assert!(!by_key("doc_notes").uses_code_analyzer());
+        assert!(by_key("code_repo").uses_code_analyzer());
+        assert!(!by_key("code_opt_out").uses_code_analyzer());
+        assert!(by_key("mixed_opt_in").uses_code_analyzer());
+        assert!(by_key("plan_code").uses_code_analyzer());
+
+        for bad in ["unknown", "--evil", "code;rm -rf /"] {
+            let bad_toml = format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "bad"
+name = "Bad"
+path = "/tmp"
+prefix = "kb-bad"
+code_analyzer = "{bad}"
+"#
+            );
+            let err = KbConfig::parse_toml(&bad_toml, Path::new("bad.toml")).unwrap_err();
+            assert!(
+                err.contains("sources.code_analyzer"),
+                "expected code_analyzer rejection for '{bad}', got: {err}"
+            );
+        }
     }
 }
