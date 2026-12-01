@@ -194,11 +194,43 @@ pub(crate) fn build_autoindex_command(
     cmd
 }
 
+/// Build the `xerj autoindex remove` command used before `--recreate` rebuilds.
+///
+/// Security invariant:
+/// - Always disables feedback via BOTH `--disable-feedback` and `XERJ_DISABLE_FEEDBACK=true`.
+pub(crate) fn build_autoindex_remove_command(
+    binary: &Path,
+    engine_url: &str,
+    prefix: &str,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("autoindex")
+        .arg("remove")
+        .arg("--url")
+        .arg(engine_url)
+        .arg("--prefix")
+        .arg(prefix)
+        .arg("--yes")
+        .arg("--disable-feedback")
+        .env("XERJ_DISABLE_FEEDBACK", "true");
+    cmd
+}
+
+fn is_empty_remove_outcome(outcome: &CommandOutcome) -> bool {
+    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    let lower = combined.to_ascii_lowercase();
+    lower.contains("\"empty\": true")
+        || lower.contains("\"empty\":true")
+        || lower.contains("nothing under this prefix to remove")
+        || lower.contains("no catalog run under this prefix")
+}
+
 pub(crate) fn sync_source(
     cfg: &KbConfig,
     client: &ReadOnlyHttpClient,
     src: &SourceConfig,
     dry_run: bool,
+    recreate: bool,
 ) -> Value {
     let canonical_path = match fs::canonicalize(&src.path) {
         Ok(p) if p.is_dir() => p,
@@ -242,8 +274,47 @@ pub(crate) fn sync_source(
         });
     }
 
-    let excludes = collect_excludes(cfg, src);
     let timeout = Duration::from_secs(src.sync_timeout_secs);
+    if recreate && !dry_run {
+        let mut rm_cmd = build_autoindex_remove_command(&binary, client.url(), &src.prefix);
+        match run_with_timeout(&mut rm_cmd, timeout) {
+            Ok(rm_out) if rm_out.timed_out => {
+                return json!({
+                    "ok": false,
+                    "target": src.key,
+                    "name": src.name,
+                    "prefix": src.prefix,
+                    "group": src.group,
+                    "exit_code": 124,
+                    "reason": "remove_timeout",
+                    "error": format!("autoindex remove timed out after {}s", src.sync_timeout_secs)
+                });
+            }
+            Ok(rm_out) if rm_out.code == 0 || is_empty_remove_outcome(&rm_out) => {}
+            Ok(rm_out) => {
+                let err_detail = if rm_out.stderr.trim().is_empty() {
+                    rm_out.stdout.trim()
+                } else {
+                    rm_out.stderr.trim()
+                };
+                return json!({
+                    "ok": false,
+                    "target": src.key,
+                    "name": src.name,
+                    "prefix": src.prefix,
+                    "group": src.group,
+                    "exit_code": rm_out.code,
+                    "reason": "remove_failed",
+                    "error": format!("autoindex remove failed before recreate: {err_detail}")
+                });
+            }
+            Err(e) => {
+                return json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e });
+            }
+        }
+    }
+
+    let excludes = collect_excludes(cfg, src);
     let run_once = |fresh: bool| -> Result<CommandOutcome, String> {
         let mut cmd = build_autoindex_command(
             &binary,
@@ -322,6 +393,7 @@ pub(crate) fn sync_source(
         "prefix": src.prefix,
         "group": src.group,
         "code_analyzer": if src.uses_code_analyzer() { "code" } else { "standard" },
+        "recreate": recreate,
         "exit_code": outcome.code,
         "reason": done.get("reason").cloned().unwrap_or_default(),
         "summary": done,
@@ -556,5 +628,60 @@ plan = "code-and-docs"
             );
             assert_feedback_strictly_disabled(&cmd);
         }
+    }
+
+    #[test]
+    fn recreate_remove_command_and_fail_closed_missing_dir_guard() {
+        let bin = Path::new("/usr/local/bin/xerj");
+        let rm_cmd = build_autoindex_remove_command(bin, "http://127.0.0.1:9200", "hub");
+        let rm_args = cmd_args_vec(&rm_cmd);
+        assert_eq!(
+            rm_args,
+            vec![
+                "autoindex",
+                "remove",
+                "--url",
+                "http://127.0.0.1:9200",
+                "--prefix",
+                "hub",
+                "--yes",
+                "--disable-feedback",
+            ]
+        );
+        assert_feedback_strictly_disabled(&rm_cmd);
+
+        // Fail-closed negative control: missing source directory MUST abort BEFORE invoking
+        // `remove` even when `recreate = true` and `xerj` binary points to a sentinel.
+        let nonexistent_dir =
+            env::temp_dir().join(format!("kbwall_missing_src_{}", std::process::id()));
+        drop(fs::remove_dir_all(&nonexistent_dir));
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+xerj_bin = "/nonexistent/should_never_be_invoked"
+
+[[sources]]
+key = "broken"
+name = "Broken"
+path = "{}"
+prefix = "kb-broken"
+group = "code"
+"#,
+                nonexistent_dir.display().to_string().replace('\\', "\\\\")
+            ),
+            Path::new("sync_missing.toml"),
+        )
+        .unwrap();
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let broken_src = cfg.sources.first().unwrap();
+        let res = sync_source(&cfg, &client, broken_src, false, true);
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(false));
+        let err = res.get("error").and_then(Value::as_str).unwrap_or("");
+        assert!(
+            err.contains("Directory does not exist"),
+            "expected directory guard error before remove, got: {err}"
+        );
     }
 }

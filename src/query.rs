@@ -21,8 +21,8 @@ pub(crate) const DOC_FORMATS: &[&str] = &[
 ];
 
 pub(crate) const CODE_FORMATS: &[&str] = &[
-    "code", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go", "sh", "bash", "zsh", "swift",
-    "java", "kt", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "plist", "css",
+    "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go", "sh", "bash", "zsh", "swift", "java",
+    "kt", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "plist", "css",
 ];
 
 const STOP_PHRASES: &[&str] = &[
@@ -1816,6 +1816,42 @@ fn sanitize_diagnostic_text(
     )
 }
 
+fn is_suppressed_ax_format_unknown_value(
+    code: Option<&str>,
+    reason: Option<&str>,
+    scope: &str,
+) -> bool {
+    let target_formats: &[&str] = match scope {
+        "code" => CODE_FORMATS,
+        "docs" => DOC_FORMATS,
+        _ => return false,
+    };
+    let Some(c) = code else {
+        return false;
+    };
+    if !c.trim().eq_ignore_ascii_case("unknown_value") {
+        return false;
+    }
+    let Some(r) = reason else {
+        return false;
+    };
+    let lower = r.to_ascii_lowercase();
+    if !lower.contains("`ax_format` has no value") {
+        return false;
+    }
+    let marker = "values seen in a sample of this index include:";
+    let Some(pos) = lower.find(marker) else {
+        return false;
+    };
+    let after = &lower[pos + marker.len()..];
+    let sample_slice = after.split('.').next().unwrap_or(after);
+    sample_slice
+        .split(',')
+        .map(|s| s.trim().trim_matches('`'))
+        .filter(|s| !s.is_empty())
+        .any(|fmt| target_formats.contains(&fmt))
+}
+
 fn is_zero_hits_hint_entry(code: Option<&str>, reason: Option<&str>) -> bool {
     if let Some(c) = code {
         if c.eq_ignore_ascii_case("lexical_on_semantic_text") {
@@ -1849,11 +1885,14 @@ fn is_zero_hits_hint_entry(code: Option<&str>, reason: Option<&str>) -> bool {
 /// - Never leaks unconfigured or out-of-scope index/prefix names (including node-wide prefix
 ///   listings and `closest:` / `candidates` suggestions).
 /// - Never leaks secret-like tokens, credentials, URLs, or `BUILTIN_SECRET_EXCLUDES` paths.
+/// - Suppresses false-positive `unknown_value` hints on `ax_format` when the sampled index
+///   already contains formats belonging to the active `scope`.
 /// - Degrades cleanly to `None` on missing, malformed, or wrong-type JSON fields.
 pub(crate) fn extract_zero_hits_diagnostic(
     raw_resp: &Value,
     cfg: &KbConfig,
     allowed_sources: &[&SourceConfig],
+    scope: &str,
 ) -> Option<ZeroHitsDiagnostic> {
     let mut reason_code: Option<String> = None;
     let mut detail_parts: Vec<String> = Vec::new();
@@ -1987,7 +2026,9 @@ pub(crate) fn extract_zero_hits_diagnostic(
             };
             let code = obj.get("code").and_then(Value::as_str);
             let reason = obj.get("reason").and_then(Value::as_str);
-            if !is_zero_hits_hint_entry(code, reason) {
+            if !is_zero_hits_hint_entry(code, reason)
+                || is_suppressed_ax_format_unknown_value(code, reason, scope)
+            {
                 continue;
             }
             let mut hint_had_sanitized_text = false;
@@ -2180,10 +2221,10 @@ pub(crate) fn execute_search(
         .and_then(Value::as_u64)
         .unwrap_or(hits.len() as u64);
     let zero_hits_reason = if hits.is_empty() && total == 0 {
-        extract_zero_hits_diagnostic(&raw, cfg, &sources).or_else(|| {
+        extract_zero_hits_diagnostic(&raw, cfg, &sources, scope).or_else(|| {
             initial_raw_fallback
                 .as_ref()
-                .and_then(|r1| extract_zero_hits_diagnostic(r1, cfg, &sources))
+                .and_then(|r1| extract_zero_hits_diagnostic(r1, cfg, &sources, scope))
         })
     } else {
         None
@@ -2928,13 +2969,14 @@ default_included = false
         let cfg = multi_source_firewall_config();
         let allowed = resolve_prefixes(&cfg, Some("notes"), None, true).unwrap();
 
-        // 1) Verified live rc.105 HTTP `/_search` `_xerj.hints` (`unknown_value` + ignored `lexical_on_semantic_text`).
+        // 1) Verified live rc.105 HTTP `/_search` `_xerj.hints` (`unknown_value` + ignored `lexical_on_semantic_text`)
+        //    when sample formats (`html, md, txt`) genuinely contain NO code formats under `scope="code"`.
         let live_http_raw = json!({
             "_xerj": {
                 "hints": [
                     {
                         "code": "unknown_value",
-                        "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*`. Values seen in a sample of this index include: html, js, md, txt. For the complete set, aggregate on the field.",
+                        "reason": "no results: `ax_format` has no value `rs` in `kb-notes-*`. Values seen in a sample of this index include: html, md, txt. For the complete set, aggregate on the field.",
                         "try": {
                             "request": "POST /kb-notes-*/_search",
                             "body": { "query": { "term": { "ax_format": "html" } } }
@@ -2949,11 +2991,11 @@ default_included = false
             "took": 5,
             "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] }
         });
-        let diag = extract_zero_hits_diagnostic(&live_http_raw, &cfg, &allowed).unwrap();
+        let diag = extract_zero_hits_diagnostic(&live_http_raw, &cfg, &allowed, "code").unwrap();
         assert_eq!(diag.reason, "unknown_value");
         let detail = diag.detail.as_deref().unwrap();
         assert!(detail.contains("`ax_format` has no value `rs` in `kb-notes-*`"));
-        assert!(detail.contains("html, js, md, txt"));
+        assert!(detail.contains("html, md, txt"));
         // Advisory lexical hint must not clutter zero-hit reason.
         assert!(!detail.contains("lexical_on_semantic_text"));
         assert!(!detail.contains("semantic_text"));
@@ -2973,7 +3015,7 @@ default_included = false
                 ]
             }
         });
-        let diag2 = extract_zero_hits_diagnostic(&no_match_raw, &cfg, &allowed).unwrap();
+        let diag2 = extract_zero_hits_diagnostic(&no_match_raw, &cfg, &allowed, "all").unwrap();
         assert_eq!(diag2.reason, "no_match");
         assert_eq!(
             diag2.detail.as_deref(),
@@ -3048,11 +3090,75 @@ default_included = false
 
         for payload in malformed_payloads {
             assert_eq!(
-                extract_zero_hits_diagnostic(&payload, &cfg, &allowed),
+                extract_zero_hits_diagnostic(&payload, &cfg, &allowed, "all"),
                 None,
                 "malformed/empty payload should degrade cleanly to None: {payload}"
             );
         }
+    }
+
+    #[test]
+    fn ax_format_false_positive_suppressed_when_scope_formats_exist_in_sample() {
+        let cfg = multi_source_firewall_config();
+        let allowed = resolve_prefixes(&cfg, Some("notes"), None, true).unwrap();
+        assert!(!CODE_FORMATS.contains(&"code"));
+
+        // Pair 1 (false positive under scope="code"): index sample has `js`, so code docs DO exist.
+        let js_sample_raw = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `py` in `kb-notes-*`. Values seen in a sample of this index include: html, js, md, txt. For the complete set, aggregate on the field."
+                }]
+            }
+        });
+        assert_eq!(
+            extract_zero_hits_diagnostic(&js_sample_raw, &cfg, &allowed, "code"),
+            None,
+            "scope=code must suppress ax_format unknown_value when sample includes code format `js`"
+        );
+        // Same sample under scope="docs": `html, md, txt` belong to DOC_FORMATS, so also suppressed.
+        assert_eq!(
+            extract_zero_hits_diagnostic(&js_sample_raw, &cfg, &allowed, "docs"),
+            None,
+            "scope=docs must suppress ax_format unknown_value when sample includes doc formats"
+        );
+
+        // Pair 2 (genuine scope mismatch): index sample ONLY has `pdf` -> ZERO code formats.
+        let pdf_only_raw = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `ax_format` has no value `py` in `kb-notes-*`. Values seen in a sample of this index include: pdf. For the complete set, aggregate on the field."
+                }]
+            }
+        });
+        let diag_mismatch =
+            extract_zero_hits_diagnostic(&pdf_only_raw, &cfg, &allowed, "code").unwrap();
+        assert_eq!(diag_mismatch.reason, "unknown_value");
+        assert!(diag_mismatch
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("include: pdf"));
+
+        // Pair 3 (non-ax_format unknown_value): NEVER suppressed even under scope="code".
+        let other_field_raw = json!({
+            "_xerj": {
+                "hints": [{
+                    "code": "unknown_value",
+                    "reason": "no results: `language` has no value `zig` in `kb-notes-*`. Values seen in a sample of this index include: js, python."
+                }]
+            }
+        });
+        let diag_other =
+            extract_zero_hits_diagnostic(&other_field_raw, &cfg, &allowed, "code").unwrap();
+        assert_eq!(diag_other.reason, "unknown_value");
+        assert!(diag_other
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("`language` has no value `zig`"));
     }
 
     #[test]
@@ -3069,9 +3175,13 @@ default_included = false
             "zero_hits_reason": "no_index",
             "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, inbox, kb-notes, secret-vault, wechat-wasabi (34 more); closest: secret-vault (search it with prefix \"secret-vault\")"
         });
-        let diag_blocked =
-            extract_zero_hits_diagnostic(&leaky_disallowed_closest, &cfg, &allowed_notes_only)
-                .unwrap();
+        let diag_blocked = extract_zero_hits_diagnostic(
+            &leaky_disallowed_closest,
+            &cfg,
+            &allowed_notes_only,
+            "all",
+        )
+        .unwrap();
         assert_eq!(diag_blocked.reason, "no_index");
         assert_eq!(diag_blocked.suggested_prefixes, Vec::<String>::new());
         let detail_blocked = diag_blocked.detail.as_deref().unwrap();
@@ -3089,7 +3199,7 @@ default_included = false
             "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; prefixes on this node: aikb, kb-notes, secret-vault (34 more); closest: kb-notes (search it with prefix \"kb-notes\")"
         });
         let diag_allowed =
-            extract_zero_hits_diagnostic(&leaky_allowed_closest, &cfg, &allowed_notes_only)
+            extract_zero_hits_diagnostic(&leaky_allowed_closest, &cfg, &allowed_notes_only, "all")
                 .unwrap();
         assert_eq!(
             diag_allowed.suggested_prefixes,
@@ -3107,13 +3217,13 @@ default_included = false
             "zero_hits_hint": "no index matches kb-notes-* — this is not a search result; closest: kb-inbox (search it with prefix \"kb-inbox\")"
         });
         let blocked_inbox =
-            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_notes_only).unwrap();
+            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_notes_only, "all").unwrap();
         assert!(
             blocked_inbox.suggested_prefixes.is_empty(),
             "opt-in kb-inbox must be filtered out when target=notes"
         );
         let allowed_inbox =
-            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_with_inbox).unwrap();
+            extract_zero_hits_diagnostic(&opt_in_hint, &cfg, &allowed_with_inbox, "all").unwrap();
         assert_eq!(
             allowed_inbox.suggested_prefixes,
             vec!["kb-inbox".to_string()],
@@ -3132,7 +3242,7 @@ default_included = false
             }
         });
         assert_eq!(
-            extract_zero_hits_diagnostic(&shadow_disallowed, &cfg, &allowed_pub_root),
+            extract_zero_hits_diagnostic(&shadow_disallowed, &cfg, &allowed_pub_root, "code"),
             None,
             "overlapping disallowed prefix kb-private-docs must not bypass firewall via shorter prefix kb"
         );
@@ -3145,7 +3255,8 @@ default_included = false
             }
         });
         assert!(
-            extract_zero_hits_diagnostic(&shadow_allowed, &cfg, &allowed_pub_root).is_some(),
+            extract_zero_hits_diagnostic(&shadow_allowed, &cfg, &allowed_pub_root, "code")
+                .is_some(),
             "control: kb-docs owned by allowed pub_root must pass"
         );
 
@@ -3171,7 +3282,7 @@ default_included = false
                 }
             });
             assert_eq!(
-                extract_zero_hits_diagnostic(&raw, &cfg, &allowed_notes_only),
+                extract_zero_hits_diagnostic(&raw, &cfg, &allowed_notes_only, "all"),
                 None,
                 "secret-bearing hint must be dropped fail-closed: {secret_reason}"
             );
@@ -3188,7 +3299,8 @@ default_included = false
             }
         });
         let diag_cand =
-            extract_zero_hits_diagnostic(&mixed_candidates, &cfg, &allowed_notes_only).unwrap();
+            extract_zero_hits_diagnostic(&mixed_candidates, &cfg, &allowed_notes_only, "all")
+                .unwrap();
         assert_eq!(
             diag_cand.suggested_prefixes,
             vec!["kb-notes-docs".to_string()]
@@ -3213,7 +3325,8 @@ default_included = false
             }
         });
         let diag_multi_ok =
-            extract_zero_hits_diagnostic(&multi_allowed, &cfg, &allowed_default_two).unwrap();
+            extract_zero_hits_diagnostic(&multi_allowed, &cfg, &allowed_default_two, "code")
+                .unwrap();
         assert_eq!(diag_multi_ok.reason, "unknown_value");
         assert!(diag_multi_ok
             .detail
@@ -3230,7 +3343,7 @@ default_included = false
             }
         });
         assert_eq!(
-            extract_zero_hits_diagnostic(&multi_tainted_optin, &cfg, &allowed_default_two),
+            extract_zero_hits_diagnostic(&multi_tainted_optin, &cfg, &allowed_default_two, "code"),
             None,
             "multi-prefix expression containing disallowed opt-in kb-inbox-* must fail closed"
         );
@@ -3244,7 +3357,12 @@ default_included = false
             }
         });
         assert_eq!(
-            extract_zero_hits_diagnostic(&multi_tainted_unconfigured, &cfg, &allowed_default_two),
+            extract_zero_hits_diagnostic(
+                &multi_tainted_unconfigured,
+                &cfg,
+                &allowed_default_two,
+                "code"
+            ),
             None,
             "multi-prefix expression containing unconfigured secret-vault-* must fail closed"
         );

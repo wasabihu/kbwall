@@ -250,6 +250,7 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
     let mut target: Option<String> = None;
     let mut group: Option<String> = None;
     let mut dry_run = false;
+    let mut recreate = false;
     let mut as_json = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -267,6 +268,10 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
             }
             "--dry-run" => {
                 dry_run = true;
+                i += 1;
+            }
+            "--recreate" => {
+                recreate = true;
                 i += 1;
             }
             "--json" => {
@@ -298,7 +303,7 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
     let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
     let results: Vec<_> = selected
         .iter()
-        .map(|s| sync::sync_source(cfg, &client, s, dry_run))
+        .map(|s| sync::sync_source(cfg, &client, s, dry_run, recreate))
         .collect();
     let all_ok = results
         .iter()

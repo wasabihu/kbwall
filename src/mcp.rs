@@ -838,9 +838,10 @@ group = "notes"
 
         // 4 sequential mock HTTP responses over loopback:
         // 1) 0-hit verified rc.105 payload with node-wide prefix leak + disallowed closest + allowed candidate
-        // 2) 0-hit verified live HTTP `_xerj.hints` `unknown_value` on allowed `kb-notes-*`
+        // 2) 0-hit verified live HTTP `_xerj.hints` `unknown_value` on allowed `kb-notes-*` (genuine mismatch: md, txt only)
         // 3) 0-hit payload tainted by secret token + malformed `zero_hits_reason`
         // 4) non-zero hit response carrying `_xerj.hints` + bogus `zero_hits_reason` (must be omitted!)
+        // 5) 0-hit false-positive `ax_format` `unknown_value` under `scope="code"` when sample contains `js` (must be suppressed!)
         let responses = vec![
             json!({
                 "took": 1,
@@ -899,6 +900,17 @@ group = "notes"
                         }
                     }]
                 }
+            })
+            .to_string(),
+            json!({
+                "_xerj": {
+                    "hints": [{
+                        "code": "unknown_value",
+                        "reason": "no results: `ax_format` has no value `py` in `kb-notes-*`. Values seen in a sample of this index include: html, js, md, txt. For the complete set, aggregate on the field."
+                    }]
+                },
+                "took": 2,
+                "hits": { "total": { "value": 0, "relation": "eq" }, "max_score": null, "hits": [] }
             })
             .to_string(),
         ];
@@ -1011,6 +1023,12 @@ default_included = false
         assert!(t4.contains("Valid hit text"), "got:\n{t4}");
         assert!(!t4.contains("zero_hits_reason"), "got:\n{t4}");
         assert!(!t4.contains("23000 bytes"), "got:\n{t4}");
+
+        // Case 5: false-positive `ax_format` `unknown_value` under `scope="code"` when sample has `js` is suppressed.
+        let t5 = call_search(105, "code");
+        assert!(t5.contains("No matches found"), "got:\n{t5}");
+        assert!(!t5.contains("zero_hits_reason"), "got:\n{t5}");
+        assert!(!t5.contains("ax_format"), "got:\n{t5}");
 
         srv.join().unwrap();
     }
