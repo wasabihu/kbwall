@@ -104,6 +104,10 @@ xerj://<percent_encoded_index>/<percent_encoded_doc_id>#b=<byte_start>-<byte_end
 
 ---
 
+## 上线前安全审计与商业支持
+
+如果你的 SaaS、多租户鉴权 / RLS 边界或 AI / MCP Agent 工具链需要上线前独立安全复核，我提供固定范围的 **48 小时纯文字异步安全审计**（免开会、脱敏 PoC 报告与可选可合入修复补丁）：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
+
 ## 安全与开源协议
 
 - 完整安全模型与架构红线见 [SECURITY.md](SECURITY.md)。
