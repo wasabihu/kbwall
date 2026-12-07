@@ -1,7 +1,8 @@
 use crate::config::KbConfig;
 use crate::http_loopback::ReadOnlyHttpClient;
 use crate::query::{
-    execute_search, fetch_status, format_search_text, format_status_text, SearchRequest,
+    execute_def, execute_search, fetch_status, format_def_text, format_search_text,
+    format_status_text, DefRequest, SearchRequest,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
@@ -71,6 +72,48 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
             },
             "annotations": {
                 "title": "Search local knowledge bases",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "kb_def",
+            "description": "Go-to-definition across indexed local codebases and opt-in reference SDKs (strictly read-only, loopback-only). Resolves exact symbol identifiers (e.g. 'execute_search', 'Sift::furnish') or capability phrases into multi-line AST signatures, exact file:start_line-end_line locations, and verifiable xerj:// evidence URIs. Pass group='deps' (or a specific target) to inspect opt-in reference SDKs before writing unfamiliar API calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": {
+                        "type": "string",
+                        "description": "Symbol identifier (e.g. 'build_autoindex_cmd', 'KbConfig::parse_toml') or short capability phrase"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "Optional AST symbol kind filter (function, method, struct, class, enum, trait, interface, type, const, module)"
+                    },
+                    "lang": {
+                        "type": "string",
+                        "description": "Optional language filter (rust, python, typescript, javascript, go, c, cpp, java, swift, kotlin)"
+                    },
+                    "group": {
+                        "type": "string",
+                        "enum": group_enum,
+                        "description": group_desc
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Optional single knowledge base key (inspect available keys via kb_status)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max definitions to return after location deduplication (1-20, default 5)"
+                    }
+                },
+                "required": ["symbol"]
+            },
+            "annotations": {
+                "title": "Look up symbol definitions in indexed codebases",
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
@@ -255,6 +298,54 @@ fn dispatch_tool(
                 },
             )?;
             Ok(format_search_text(&resp))
+        }
+        "kb_def" => {
+            let symbol = args
+                .get("symbol")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Missing required non-empty parameter 'symbol'".to_string())?;
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lang = args
+                .get("lang")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let group = args
+                .get("group")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all");
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(5, |v| v.clamp(1, 20) as usize);
+            let include_non_default = group.is_some() || target.is_some();
+
+            let resp = execute_def(
+                cfg,
+                client,
+                &DefRequest {
+                    symbol,
+                    kind,
+                    lang,
+                    target,
+                    group,
+                    include_non_default,
+                    limit,
+                },
+            )?;
+            Ok(format_def_text(&resp))
         }
         "kb_status" => {
             let st = fetch_status(cfg, client);
@@ -530,7 +621,7 @@ group = "notes"
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, vec!["kb_search", "kb_status", "kb_read"]);
+        assert_eq!(names, vec!["kb_search", "kb_def", "kb_status", "kb_read"]);
         for tool in tools_arr {
             assert_eq!(
                 tool.pointer("/annotations/readOnlyHint")
@@ -565,7 +656,7 @@ group = "notes"
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names2, vec!["kb_search", "kb_status"]);
+        assert_eq!(names2, vec!["kb_search", "kb_def", "kb_status"]);
     }
 
     #[test]
@@ -1029,6 +1120,252 @@ default_included = false
         assert!(t5.contains("No matches found"), "got:\n{t5}");
         assert!(!t5.contains("zero_hits_reason"), "got:\n{t5}");
         assert!(!t5.contains("ax_format"), "got:\n{t5}");
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_kb_def_end_to_end_and_negative_controls() {
+        use std::net::{Shutdown, TcpListener};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let expected_paths = [
+            "/kb-code-*/_search",
+            "/kb-deps-*/_search",
+            "/kb-code-*/_search",
+        ];
+        let responses = vec![
+            json!({
+                "took": 5,
+                "hits": {
+                    "total": { "value": 2, "relation": "eq" },
+                    "hits": [
+                        {
+                            "_index": "kb-code-docs",
+                            "_id": "blocked-sec",
+                            "_score": 250.0,
+                            "_source": {
+                                "ax_path": "secret_tokens.rs",
+                                "ax_format": "rs",
+                                "name": "furnish",
+                                "start_line": 1,
+                                "code": "const TOKEN: &str = \"leak\";"
+                            }
+                        },
+                        {
+                            "_index": "kb-code-docs",
+                            "_id": "ok-def",
+                            "_score": 180.0,
+                            "_source": {
+                                "ax_path": "src/sift.rs",
+                                "ax_format": "rs",
+                                "ax_locator": "code:42:furnish",
+                                "name": "furnish",
+                                "kind": "function",
+                                "language": "rust",
+                                "start_line": 42,
+                                "end_line": 50,
+                                "code": "pub fn furnish(width: usize, depth: usize) -> Self"
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+            json!({
+                "took": 4,
+                "hits": {
+                    "total": { "value": 1, "relation": "eq" },
+                    "hits": [{
+                        "_index": "kb-deps-docs",
+                        "_id": "sdk-def",
+                        "_score": 190.0,
+                        "_source": {
+                            "ax_path": "packages/sandbox/src/index.ts",
+                            "ax_format": "ts",
+                            "ax_locator": "code:88:getSandbox",
+                            "name": "getSandbox",
+                            "kind": "function",
+                            "language": "typescript",
+                            "start_line": 88,
+                            "end_line": 96,
+                            "code": "export function getSandbox(ns: DurableObjectNamespace, id: string): Sandbox"
+                        }
+                    }]
+                }
+            })
+            .to_string(),
+            json!({
+                "took": 2,
+                "hits": { "total": { "value": 0, "relation": "eq" }, "hits": [] },
+                "_xerj": {
+                    "hints": [{
+                        "code": "zero_hits",
+                        "reason": format!(
+                            "no results in `kb-code-*`; prefixes on this node: kb-code, kb-deps, secret-vault; token={}-ant-api03-1234567890abcdef",
+                            "sk"
+                        ),
+                        "candidates": ["kb-code-docs", "kb-deps-docs", "secret-vault-docs"]
+                    }]
+                }
+            })
+            .to_string(),
+        ];
+
+        let srv = thread::spawn(move || {
+            for (idx, (body, expected)) in responses.into_iter().zip(expected_paths).enumerate() {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                let req_head = String::from_utf8_lossy(&req);
+                assert!(
+                    req_head.starts_with(&format!("POST {expected}")),
+                    "call {idx} expected POST {expected}, got: {req_head}"
+                );
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[[groups]]
+key = "code"
+label = "Code"
+
+[[groups]]
+key = "deps"
+label = "Reference SDKs"
+
+[[sources]]
+key = "core"
+name = "Core"
+path = "/tmp"
+prefix = "kb-code"
+group = "code"
+default_included = true
+
+[[sources]]
+key = "deps_sandbox"
+name = "Sandbox SDK"
+path = "/tmp"
+prefix = "kb-deps"
+group = "deps"
+default_included = false
+"#
+            ),
+            Path::new("e2e_def.toml"),
+        )
+        .unwrap();
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+
+        // Verify tools/list advertises `kb_def` as read-only and closed-world.
+        let list_resp = handle_jsonrpc_message(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &cfg,
+            &client,
+        )
+        .unwrap();
+        let tools = list_resp
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .unwrap();
+        let kb_def_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("kb_def"))
+            .expect("tools/list must include kb_def");
+        assert_eq!(
+            kb_def_tool
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 1) Default `kb_def` hits ONLY `kb-code-*` (opt-in `kb-deps-*` isolated) and filters secret file.
+        let r1 = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_def",
+                    "arguments": { "symbol": "Sift::furnish", "kind": "fn", "lang": "rs" }
+                }
+            }),
+            &cfg,
+            &client,
+        )
+        .unwrap();
+        let t1 = r1
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(t1.contains("furnish [function · rust]"), "got:\n{t1}");
+        assert!(t1.contains("path: /tmp/src/sift.rs:42-50"), "got:\n{t1}");
+        assert!(!t1.contains("secret_tokens"), "got:\n{t1}");
+
+        // 2) Opt-in `group = "deps"` explicitly routes to `kb-deps-*`.
+        let r2 = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_def",
+                    "arguments": { "symbol": "getSandbox", "group": "deps", "lang": "ts" }
+                }
+            }),
+            &cfg,
+            &client,
+        )
+        .unwrap();
+        let t2 = r2
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(
+            t2.contains("getSandbox [function · typescript]"),
+            "got:\n{t2}"
+        );
+        assert!(
+            t2.contains("packages/sandbox/src/index.ts:88-96"),
+            "got:\n{t2}"
+        );
+
+        // 3) Zero-hits fail-closed sanitization drops secret tokens and unconfigured prefixes.
+        let r3 = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_def",
+                    "arguments": { "symbol": "MissingType" }
+                }
+            }),
+            &cfg,
+            &client,
+        )
+        .unwrap();
+        let t3 = r3
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(t3.contains("No definitions found"), "got:\n{t3}");
+        assert!(!t3.contains("secret-vault"), "got:\n{t3}");
+        assert!(!t3.contains("kb-deps"), "got:\n{t3}");
+        assert!(!t3.contains("ant-api03"), "got:\n{t3}");
 
         srv.join().unwrap();
     }

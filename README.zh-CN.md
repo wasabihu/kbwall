@@ -22,7 +22,7 @@
 | 核心保障 | `kbwall` 的硬约束 |
 | :--- | :--- |
 | **架构级断网（Air-Gapped by Construction）** | **零 TLS 网络库依赖**，默认只允许回环地址（`127.0.0.1` / `localhost` / `::1`）明文 HTTP —— 从编译层面杜绝静默联网、遥测上报或自动提 PR。 |
-| **编译级只读 MCP** | 仅暴露 **3 个纯只读工具**（`kb_search`、`kb_status`、可选 `kb_read`）；内部 HTTP 客户端只实现 `GET` 与 `POST .../_search`，无任何 `PUT`/`DELETE`/`/_bulk` 写入能力。 |
+| **编译级只读 MCP** | 仅暴露 **4 个纯只读工具**（`kb_search`、`kb_def`、`kb_status`、可选 `kb_read`）；内部 HTTP 客户端只实现 `GET` 与 `POST .../_search`，无任何 `PUT`/`DELETE`/`/_bulk` 写入能力。 |
 | **不可弱化的密钥排除表** | 在 `kbwall sync` 与 `kb_read` 两端强制拦截 `.env`、`.env.*`、`*.key`、`*.pem`、`*secret*`、`*credential*`、`*token*.json`、SSH 私钥与 `*.sqlite*`，并对路径做规范化解析防软链逃逸。 |
 | **全语种通用 + 全字库离线中文增强** | 英文及各类 Unicode 外文原生走词元锚点 + 拼写容错；遇到中文或中英混排时自动激活内置 88 KB 离线字表（覆盖 **全部 20,992 个 BMP 汉字 `U+4E00..=U+9FFF`**），实现**繁简双向归一、词表同音拼音纠偏、法条/章节数字变体（`第3条` ↔ `第三条`）**，macOS / Linux / Windows 三端完全一致。 |
 | **多知识库分层降噪** | 用一份 `kb.toml` 统一管理几十个目录，支持领域 `group`、`docs / code / all` 作用域隔离，以及 `default_included = false`（如收件箱/聊天记录默认不干扰常规检索）。 |
@@ -69,11 +69,12 @@ codex mcp add kbwall -- ~/.local/bin/kbwall mcp
 
 ---
 
-## 暴露的 3 个纯只读 MCP 工具
+## 暴露的 4 个纯只读 MCP 工具
 
 1. **`kb_search`**：跨配置知识库检索，支持 `query`、`scope`（`docs` / `code` / `all`）、`group`、`target`、`limit`（`1..=15`）与 `mode`（`bm25` / `hybrid`，所有过滤条件均下推至 `hybrid` 各子分支，无向量时自动回退 BM25），返回精确路径、起止行号、PDF 页码（如 `p.211/257`）、标准 `xerj://` 证据句柄（`cite`）与摘录。
-2. **`kb_status`**：查看本机引擎在线状态、总索引片段数、领域分组及各分库路径。
-3. **`kb_read`**（可通过 `security.allow_passage_read = false` 关闭）：按白名单只读查看命中文件的上下文片段（默认单次最多 80 行），强制拦截目录外路径、符号链接逃逸、二进制文件与敏感密钥文件。
+2. **`kb_def`**：跨本地代码仓与按需隔离参考源（如 `group = "deps"`，`default_included = false`）精确查询 AST 符号定义与多行签名，支持 `symbol`（如 `build_autoindex_cmd`、`Sift::furnish`）、`kind`、`lang` 过滤、同位置去重及 `xerj://` 证据句柄。
+3. **`kb_status`**：查看本机引擎在线状态、总索引片段数、领域分组及各分库路径。
+4. **`kb_read`**（可通过 `security.allow_passage_read = false` 关闭）：按白名单只读查看命中文件的上下文片段（默认单次最多 80 行），强制拦截目录外路径、符号链接逃逸、二进制文件与敏感密钥文件。
 
 ---
 

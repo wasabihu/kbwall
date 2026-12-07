@@ -9,8 +9,8 @@ mod sync;
 use config::{default_config_path, expand_tilde, KbConfig};
 use http_loopback::ReadOnlyHttpClient;
 use query::{
-    execute_search, fetch_status, format_search_text, format_status_text, search_response_to_json,
-    SearchRequest,
+    def_response_to_json, execute_def, execute_search, fetch_status, format_def_text,
+    format_search_text, format_status_text, search_response_to_json, DefRequest, SearchRequest,
 };
 use serde_json::json;
 use std::env;
@@ -23,8 +23,9 @@ fn print_help() {
          USAGE:\n\
            kbwall <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
-           mcp       Start read-only stdio MCP server (kb_search, kb_status, kb_read)\n\
+           mcp       Start read-only stdio MCP server (kb_search, kb_def, kb_status, kb_read)\n\
            search    Search configured knowledge bases from the terminal\n\
+           def       Look up AST symbol definitions and signatures (go-to-definition)\n\
            status    Check engine health and indexed passage counts\n\
            read      Read a whitelisted file slice (enforces root & secret exclusions)\n\
            sync      Sync configured sources via local `xerj autoindex` (feedback disabled)\n\
@@ -161,6 +162,99 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
         }
         Err(e) => {
             eprintln!("kbwall search error: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_def(cfg: &KbConfig, args: &[String]) -> i32 {
+    let mut sym_parts: Vec<String> = Vec::new();
+    let mut kind: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut group: Option<String> = None;
+    let mut limit: usize = 5;
+    let mut include_all = false;
+    let mut as_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args.get(i) else {
+            break;
+        };
+        match a.as_str() {
+            "--kind" if i + 1 < args.len() => {
+                kind = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--lang" if i + 1 < args.len() => {
+                lang = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--target" if i + 1 < args.len() => {
+                target = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--group" if i + 1 < args.len() => {
+                group = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "-k" | "--limit" if i + 1 < args.len() => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    limit = v.clamp(1, 20);
+                }
+                i += 2;
+            }
+            "--include-opt-in" | "--all-sources" => {
+                include_all = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => {
+                sym_parts.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let symbol = sym_parts.join(" ");
+    if symbol.trim().is_empty() {
+        eprintln!(
+            "Usage: kbwall def <symbol> [--kind <k>] [--lang <l>] [--group <g>] [--target <t>] [-k N] [--json]"
+        );
+        return 2;
+    }
+    let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+    let include_non_default = include_all || group.is_some() || target.is_some();
+    match execute_def(
+        cfg,
+        &client,
+        &DefRequest {
+            symbol: &symbol,
+            kind: kind.as_deref(),
+            lang: lang.as_deref(),
+            target: target.as_deref(),
+            group: group.as_deref(),
+            include_non_default,
+            limit,
+        },
+    ) {
+        Ok(resp) => {
+            if as_json {
+                let payload = def_response_to_json(&resp);
+                if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                    println!("{s}");
+                }
+            } else {
+                println!("{}", format_def_text(&resp));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("kbwall def error: {e}");
             1
         }
     }
@@ -480,6 +574,7 @@ fn main() {
     let rc = match cmd {
         "mcp" => mcp::run_stdio_server(&cfg),
         "search" => cmd_search(&cfg, sub_args),
+        "def" => cmd_def(&cfg, sub_args),
         "status" => cmd_status(&cfg, sub_args),
         "read" => cmd_read(&cfg, sub_args),
         "sync" => cmd_sync(&cfg, sub_args),

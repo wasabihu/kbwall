@@ -22,7 +22,8 @@ pub(crate) const DOC_FORMATS: &[&str] = &[
 
 pub(crate) const CODE_FORMATS: &[&str] = &[
     "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "rs", "go", "sh", "bash", "zsh", "swift", "java",
-    "kt", "c", "cpp", "h", "sql", "yaml", "yml", "toml", "plist", "css",
+    "kt", "c", "cpp", "h", "rb", "php", "cs", "scala", "lua", "zig", "sol", "sql", "yaml", "yml",
+    "toml", "plist", "css",
 ];
 
 const STOP_PHRASES: &[&str] = &[
@@ -115,6 +116,48 @@ pub(crate) struct SearchRequest<'a> {
     pub(crate) limit: usize,
     pub(crate) mode: &'a str,
     pub(crate) max_chars: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DefRequest<'a> {
+    pub(crate) symbol: &'a str,
+    pub(crate) kind: Option<&'a str>,
+    pub(crate) lang: Option<&'a str>,
+    pub(crate) target: Option<&'a str>,
+    pub(crate) group: Option<&'a str>,
+    pub(crate) include_non_default: bool,
+    pub(crate) limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DefHit {
+    pub(crate) index: String,
+    pub(crate) doc_id: String,
+    pub(crate) cite: Option<String>,
+    pub(crate) target_key: String,
+    pub(crate) target_name: String,
+    pub(crate) group: String,
+    pub(crate) format: String,
+    pub(crate) rel_path: String,
+    pub(crate) abs_path: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) language: String,
+    pub(crate) lines: String,
+    pub(crate) score: f64,
+    pub(crate) code: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DefResponse {
+    pub(crate) symbol: String,
+    pub(crate) kind_filter: Option<String>,
+    pub(crate) lang_filter: Option<String>,
+    pub(crate) group: String,
+    pub(crate) took_ms: u64,
+    pub(crate) total: u64,
+    pub(crate) hits: Vec<DefHit>,
+    pub(crate) zero_hits_reason: Option<ZeroHitsDiagnostic>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +367,9 @@ fn unicode_anchor_unit(term: &str, fields: &[&str], fuzzy: bool, docs_only: bool
         json!({ "wildcard": { "ax_path": { "value": format!("*{esc}*"), "case_insensitive": true, "boost": 3.0 } } }),
     ];
     if !docs_only {
+        should.push(json!({ "term": { "name": { "value": term, "case_insensitive": true, "boost": 6.0 } } }));
+        should.push(json!({ "match_phrase": { "code": { "query": term, "boost": 4.0 } } }));
+        should.push(json!({ "match_phrase": { "impl": { "query": term, "boost": 2.0 } } }));
         should.push(json!({ "match_phrase": { "text": { "query": term, "boost": 2.5 } } }));
     }
     if fuzzy && term.chars().count() >= 4 && term.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -331,7 +377,7 @@ fn unicode_anchor_unit(term: &str, fields: &[&str], fuzzy: bool, docs_only: bool
         let fuzzy_fields: &[&str] = if docs_only {
             &["body", "title"]
         } else {
-            &["body", "title", "defs", "text"]
+            &["body", "title", "defs", "code", "impl", "text"]
         };
         for f in fuzzy_fields {
             should.push(json!({
@@ -428,13 +474,30 @@ pub(crate) fn build_search_body(
     fuzzy_terms: bool,
 ) -> Value {
     let bool_clause = if scope == "code" {
-        let code_fields = &["defs^4", "symbols.name^3", "code^2", "body", "text"];
+        let code_fields = &[
+            "defs^4",
+            "symbols.name^3",
+            "code^3.5",
+            "impl^1.8",
+            "body",
+            "text",
+        ];
         let mut must_clauses: Vec<Value> = Vec::new();
         let mut code_should: Vec<Value> = vec![
             json!({ "multi_match": { "query": query, "fields": code_fields, "type": "most_fields", "lenient": true, "boost": 2.0 } }),
             json!({ "match_phrase": { "defs": { "query": query, "boost": 4.0 } } }),
+            json!({ "match_phrase": { "code": { "query": query, "boost": 4.5 } } }),
+            json!({ "match_phrase": { "impl": { "query": query, "boost": 2.0 } } }),
             json!({ "match_phrase": { "body": { "query": query, "boost": 2.5 } } }),
         ];
+        if !query.chars().any(char::is_whitespace) {
+            code_should.push(json!({
+                "term": { "name": { "value": query, "case_insensitive": true, "boost": 8.0 } }
+            }));
+            code_should.push(json!({
+                "prefix": { "ax_locator": { "value": "code:", "boost": 3.0 } }
+            }));
+        }
         let mut core_units: Vec<Value> = Vec::new();
         for w in info.unicode_terms.iter().take(10) {
             let esc = escape_es_wildcard(w);
@@ -475,12 +538,19 @@ pub(crate) fn build_search_body(
         let text_fields: &[&str] = if docs_only {
             &["body^2", "title^1.5", "path"]
         } else {
-            &["body^2", "text^1.5", "defs^3", "symbols.name^2"]
+            &[
+                "body^2",
+                "text^1.5",
+                "defs^3",
+                "code^2.5",
+                "impl^1.2",
+                "symbols.name^2",
+            ]
         };
         let mm_fields: &[&str] = if docs_only {
             &["body", "title^1.5", "path"]
         } else {
-            &["body", "defs^2", "text"]
+            &["body", "defs^2", "code^2", "impl", "text"]
         };
         let mut must_clauses: Vec<Value> = Vec::new();
         let mut should: Vec<Value> = vec![
@@ -628,7 +698,11 @@ pub(crate) fn build_search_body(
         "_source": [
             "ax_path",
             "ax_format",
+            "ax_locator",
             "title",
+            "name",
+            "kind",
+            "language",
             "start_line",
             "end_line",
             "line",
@@ -638,7 +712,8 @@ pub(crate) fn build_search_body(
             "body",
             "text",
             "content",
-            "code"
+            "code",
+            "impl"
         ]
     });
     // XERJ rejects `fields: ["_passage"]` on `hybrid` fusion queries (HTTP 400); request
@@ -967,7 +1042,7 @@ fn resolve_source_text<'a>(
             return Some((pf, s));
         }
     }
-    for cand in ["body", "text", "content", "code"] {
+    for cand in ["body", "text", "content", "code", "impl"] {
         if let Some(s) = src
             .get(cand)
             .and_then(Value::as_str)
@@ -2458,6 +2533,663 @@ pub(crate) fn format_status_text(st: &EngineStatus) -> String {
     lines.join("\n")
 }
 
+fn sanitize_filter_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#'))
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn normalize_def_kinds(raw: &str) -> Vec<String> {
+    let Some(tok) = sanitize_filter_token(raw) else {
+        return Vec::new();
+    };
+    match tok.as_str() {
+        "fn" | "func" | "function" | "def" => {
+            vec!["function".to_string(), "method".to_string()]
+        }
+        "method" => vec!["method".to_string()],
+        "struct" | "record" => vec!["struct".to_string()],
+        "class" => vec!["class".to_string()],
+        "enum" => vec!["enum".to_string()],
+        "trait" | "interface" | "protocol" => {
+            vec!["trait".to_string(), "interface".to_string()]
+        }
+        "type" | "typedef" | "alias" | "type_alias" => {
+            vec!["type".to_string(), "type_alias".to_string()]
+        }
+        "const" | "constant" | "static" => vec![
+            "const".to_string(),
+            "constant".to_string(),
+            "static".to_string(),
+        ],
+        "mod" | "module" | "namespace" => {
+            vec!["module".to_string(), "namespace".to_string()]
+        }
+        _ => vec![tok],
+    }
+}
+
+pub(crate) fn normalize_def_lang_and_formats(raw: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let tok = sanitize_filter_token(raw)?;
+    let (langs, fmts): (&[&str], &[&str]) = match tok.as_str() {
+        "rs" | "rust" => (&["rust"], &["rs"]),
+        "py" | "python" => (&["python"], &["py"]),
+        "ts" | "tsx" | "typescript" => (&["typescript", "tsx"], &["ts", "tsx"]),
+        "js" | "jsx" | "mjs" | "cjs" | "javascript" => {
+            (&["javascript", "jsx"], &["js", "jsx", "mjs", "cjs"])
+        }
+        "go" | "golang" => (&["go"], &["go"]),
+        "c" => (&["c"], &["c", "h"]),
+        "cpp" | "c++" | "cxx" | "cc" | "hpp" => (&["cpp", "c++"], &["cpp", "h"]),
+        "java" => (&["java"], &["java"]),
+        "kt" | "kotlin" => (&["kotlin"], &["kt"]),
+        "swift" => (&["swift"], &["swift"]),
+        "rb" | "ruby" => (&["ruby"], &["rb"]),
+        "php" => (&["php"], &["php"]),
+        "cs" | "csharp" | "c#" | "c_sharp" => (&["csharp", "c_sharp"], &["cs"]),
+        "sh" | "bash" | "zsh" | "shell" => (&["bash", "sh", "shell"], &["sh", "bash", "zsh"]),
+        _ => {
+            return Some((vec![tok.clone()], vec![tok]));
+        }
+    };
+    Some((
+        langs.iter().map(|s| (*s).to_string()).collect(),
+        fmts.iter().map(|s| (*s).to_string()).collect(),
+    ))
+}
+
+pub(crate) fn clean_symbol_input(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches('`')
+        .trim()
+        .trim_end_matches("()")
+        .trim()
+}
+
+pub(crate) fn split_qualified_symbol(raw: &str) -> (Option<&str>, &str) {
+    let cleaned = clean_symbol_input(raw);
+    if cleaned.is_empty() || cleaned.chars().any(char::is_whitespace) {
+        return (None, cleaned);
+    }
+    if let Some((qual, mem)) = cleaned.rsplit_once("::") {
+        let q = qual.trim();
+        let m = mem.trim();
+        if !q.is_empty() && !m.is_empty() {
+            return (Some(q), m);
+        }
+    }
+    if let Some((qual, mem)) = cleaned.rsplit_once('.') {
+        let q = qual.trim();
+        let m = mem.trim();
+        if !q.is_empty() && !m.is_empty() {
+            return (Some(q), m);
+        }
+    }
+    (None, cleaned)
+}
+
+pub(crate) fn build_def_body(
+    symbol: &str,
+    kind: Option<&str>,
+    lang: Option<&str>,
+    fetch_size: usize,
+) -> Value {
+    let cleaned = clean_symbol_input(symbol);
+    let (qualifier, member) = split_qualified_symbol(cleaned);
+    let is_single_ident = !cleaned.chars().any(char::is_whitespace);
+
+    let mut primary_should: Vec<Value> = Vec::new();
+    if is_single_ident {
+        primary_should.push(json!({
+            "term": { "name": { "value": member, "case_insensitive": true, "boost": 24.0 } }
+        }));
+        if member != cleaned {
+            primary_should.push(json!({
+                "term": { "name": { "value": cleaned, "case_insensitive": true, "boost": 20.0 } }
+            }));
+        }
+        if member.chars().count() >= 3 {
+            let esc_m = escape_es_wildcard(member);
+            primary_should.push(json!({
+                "wildcard": { "name": { "value": format!("*{esc_m}*"), "case_insensitive": true, "boost": 7.0 } }
+            }));
+        }
+        primary_should.push(json!({
+            "match_phrase": { "code": { "query": member, "boost": 10.0 } }
+        }));
+        primary_should.push(json!({
+            "match_phrase": { "defs": { "query": member, "boost": 6.0 } }
+        }));
+        primary_should.push(json!({
+            "multi_match": {
+                "query": member,
+                "fields": ["code^5", "defs^4", "symbols.name^4", "impl^1.5"],
+                "type": "most_fields",
+                "lenient": true,
+                "boost": 2.5
+            }
+        }));
+    } else {
+        primary_should.push(json!({
+            "match_phrase": { "code": { "query": cleaned, "boost": 12.0 } }
+        }));
+        primary_should.push(json!({
+            "match_phrase": { "description": { "query": cleaned, "boost": 8.0 } }
+        }));
+        primary_should.push(json!({
+            "match_phrase": { "impl": { "query": cleaned, "boost": 5.0 } }
+        }));
+        primary_should.push(json!({
+            "multi_match": {
+                "query": cleaned,
+                "fields": ["code^6", "defs^4", "symbols.name^4", "description^3", "impl^2", "body"],
+                "type": "most_fields",
+                "lenient": true,
+                "boost": 3.0
+            }
+        }));
+    }
+
+    let mut bonus_should: Vec<Value> = vec![json!({
+        "prefix": { "ax_locator": { "value": "code:", "boost": 8.0 } }
+    })];
+    if let Some(qual) = qualifier {
+        let esc_q = escape_es_wildcard(qual);
+        bonus_should.push(json!({
+            "match_phrase": { "code": { "query": qual, "boost": 5.0 } }
+        }));
+        bonus_should.push(json!({
+            "match_phrase": { "impl": { "query": qual, "boost": 4.0 } }
+        }));
+        bonus_should.push(json!({
+            "wildcard": { "ax_path": { "value": format!("*{esc_q}*"), "case_insensitive": true, "boost": 4.0 } }
+        }));
+        bonus_should.push(json!({
+            "wildcard": { "title": { "value": format!("*{esc_q}*"), "case_insensitive": true, "boost": 3.5 } }
+        }));
+    }
+
+    let mut filters: Vec<Value> = vec![json!({ "terms": { "ax_format": CODE_FORMATS } })];
+    if let Some(k) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        let kinds = normalize_def_kinds(k);
+        if !kinds.is_empty() {
+            filters.push(json!({ "terms": { "kind": kinds } }));
+        }
+    }
+    if let Some(l) = lang.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((langs, fmts)) = normalize_def_lang_and_formats(l) {
+            filters.push(json!({
+                "bool": {
+                    "should": [
+                        { "terms": { "language": langs } },
+                        { "terms": { "ax_format": fmts } }
+                    ],
+                    "minimum_should_match": 1
+                }
+            }));
+        }
+    }
+
+    json!({
+        "size": fetch_size,
+        "_source": [
+            "ax_path",
+            "path",
+            "ax_format",
+            "ax_locator",
+            "name",
+            "title",
+            "kind",
+            "language",
+            "start_line",
+            "end_line",
+            "line",
+            "code",
+            "defs"
+        ],
+        "fields": ["_passage"],
+        "query": {
+            "bool": {
+                "must": [{
+                    "bool": {
+                        "should": primary_should,
+                        "minimum_should_match": 1
+                    }
+                }],
+                "should": bonus_should,
+                "filter": filters,
+                "must_not": [{ "prefix": { "ax_format": "bak-" } }]
+            }
+        }
+    })
+}
+
+fn format_code_signature(raw: &str, max_lines: usize, max_chars: usize) -> String {
+    let trimmed = raw.trim_matches(|c: char| c == '\n' || c == '\r');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut kept_lines: Vec<&str> = Vec::with_capacity(max_lines);
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+    for (idx, line) in trimmed.lines().enumerate() {
+        if idx >= max_lines {
+            truncated = true;
+            break;
+        }
+        let clean_line = line.trim_end();
+        let next_chars = total_chars + clean_line.chars().count() + usize::from(idx > 0);
+        if next_chars > max_chars {
+            if kept_lines.is_empty() {
+                let cut: String = clean_line
+                    .chars()
+                    .take(max_chars.saturating_sub(1))
+                    .collect();
+                return format!("{cut}…");
+            }
+            truncated = true;
+            break;
+        }
+        kept_lines.push(clean_line);
+        total_chars = next_chars;
+    }
+    let mut out = kept_lines.join("\n");
+    if truncated {
+        out.push_str("\n...");
+    }
+    out
+}
+
+pub(crate) fn normalize_def_hits(raw_resp: &Value, cfg: &KbConfig, limit: usize) -> Vec<DefHit> {
+    let Some(arr) = raw_resp.pointer("/hits/hits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<DefHit> = Vec::with_capacity(arr.len().min(limit));
+    let mut seen_locs: HashSet<(String, u64)> = HashSet::with_capacity(arr.len());
+
+    for item in arr {
+        if out.len() >= limit {
+            break;
+        }
+        let idx_name = item
+            .get("_index")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let doc_id = item
+            .get("_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let src = item.get("_source").unwrap_or(&Value::Null);
+
+        let rel_path = src
+            .get("ax_path")
+            .or_else(|| src.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let owner = cfg.match_index_owner(&idx_name);
+        // P0-2 firewall guard: never leak excluded secret files or traversal paths via definitions.
+        if cfg.is_hit_path_blocked(owner, &rel_path) {
+            continue;
+        }
+        let (target_key, target_name, group, abs_path) = match owner {
+            Some(o) => {
+                let abs = if rel_path.is_empty() {
+                    o.path.display().to_string()
+                } else {
+                    o.path.join(&rel_path).display().to_string()
+                };
+                (o.key.clone(), o.name.clone(), o.group.clone(), abs)
+            }
+            None => (
+                String::new(),
+                idx_name.clone(),
+                String::new(),
+                rel_path.clone(),
+            ),
+        };
+
+        let start = src
+            .get("start_line")
+            .or_else(|| src.get("line"))
+            .and_then(Value::as_u64);
+        let end = src.get("end_line").and_then(Value::as_u64).or(start);
+        let dedup_line = start.unwrap_or(0);
+        let dedup_key = (abs_path.clone(), dedup_line);
+        if dedup_line > 0 && !seen_locs.insert(dedup_key) {
+            continue;
+        }
+
+        let lines = match (start, end) {
+            (Some(s), Some(e)) if s > 0 && e > 0 && s != e => format!("{s}-{e}"),
+            (Some(s), _) if s > 0 => s.to_string(),
+            _ => String::new(),
+        };
+
+        let passage_val = item.pointer("/fields/_passage/0");
+        let passage_field = passage_val
+            .and_then(|v| v.get("field"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let passage_start = passage_val
+            .and_then(|v| v.get("start_offset"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let passage_end = passage_val
+            .and_then(|v| v.get("end_offset"))
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
+        let passage_text = passage_val
+            .and_then(|v| v.as_str().or_else(|| v.get("text").and_then(Value::as_str)))
+            .filter(|s| !s.is_empty());
+
+        let src_code = src
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let src_defs = src
+            .get("defs")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        let (raw_sig, cite) = if let Some(c) = src_code {
+            let formatted = format_code_signature(c, 24, 1400);
+            let uri_excerpt = formatted.trim_end_matches("\n...");
+            let uri = build_xerj_evidence_uri(&idx_name, &doc_id, "code", c, uri_excerpt);
+            (formatted, uri)
+        } else if let Some(pt) = passage_text {
+            let formatted = format_code_signature(pt, 24, 1400);
+            let uri = match (passage_start, passage_end) {
+                (Some(so), Some(eo)) if so < eo && eo.saturating_sub(so) == pt.len() => {
+                    format_xerj_uri(&idx_name, &doc_id, passage_field, so, Some(eo))
+                }
+                _ => src_defs.and_then(|d| {
+                    build_xerj_evidence_uri(
+                        &idx_name,
+                        &doc_id,
+                        "defs",
+                        d,
+                        formatted.trim_end_matches("\n..."),
+                    )
+                }),
+            };
+            (formatted, uri)
+        } else if let Some(d) = src_defs {
+            let formatted = format_code_signature(d, 24, 1400);
+            let uri = build_xerj_evidence_uri(
+                &idx_name,
+                &doc_id,
+                "defs",
+                d,
+                formatted.trim_end_matches("\n..."),
+            );
+            (formatted, uri)
+        } else {
+            (String::new(), None)
+        };
+
+        let name = src
+            .get("name")
+            .or_else(|| src.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = src
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let language = src
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let fmt = src
+            .get("ax_format")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let score =
+            (item.get("_score").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0).round() / 1000.0;
+
+        out.push(DefHit {
+            index: idx_name,
+            doc_id,
+            cite,
+            target_key,
+            target_name,
+            group,
+            format: fmt,
+            rel_path,
+            abs_path,
+            name,
+            kind,
+            language,
+            lines,
+            score,
+            code: raw_sig,
+        });
+    }
+    out
+}
+
+pub(crate) fn execute_def(
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    req: &DefRequest<'_>,
+) -> Result<DefResponse, String> {
+    let cleaned = clean_symbol_input(req.symbol);
+    if cleaned.is_empty() {
+        return Err("Symbol must not be empty".to_string());
+    }
+    if cleaned.chars().count() > MAX_QUERY_CHARS || cleaned.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "Symbol exceeds safety limit (max {MAX_QUERY_CHARS} chars / {MAX_QUERY_BYTES} bytes)"
+        ));
+    }
+    let kind_clean = req.kind.map(str::trim).filter(|s| !s.is_empty());
+    let lang_clean = req.lang.map(str::trim).filter(|s| !s.is_empty());
+    let sources = resolve_prefixes(cfg, req.target, req.group, req.include_non_default)?;
+    if sources.is_empty() {
+        return Ok(DefResponse {
+            symbol: cleaned.to_string(),
+            kind_filter: kind_clean.map(ToString::to_string),
+            lang_filter: lang_clean.map(ToString::to_string),
+            group: req.group.unwrap_or("all").to_string(),
+            took_ms: 0,
+            total: 0,
+            hits: Vec::new(),
+            zero_hits_reason: None,
+        });
+    }
+
+    let index_pattern = sources
+        .iter()
+        .map(|s| format!("{}-*", s.prefix))
+        .collect::<Vec<_>>()
+        .join(",");
+    let search_path =
+        format!("/{index_pattern}/_search?strict_unknown_fields=false&ignore_unavailable=true");
+    let fetch_size = (req.limit.saturating_mul(4)).clamp(12, 80);
+    let body = build_def_body(cleaned, kind_clean, lang_clean, fetch_size);
+    let raw = client
+        .post_search_json(&search_path, &body, Duration::from_secs(15))
+        .map_err(|e| e.to_string())?;
+
+    let hits = normalize_def_hits(&raw, cfg, req.limit);
+    let took_ms = raw.get("took").and_then(Value::as_u64).unwrap_or(0);
+    let total = raw
+        .pointer("/hits/total/value")
+        .and_then(Value::as_u64)
+        .unwrap_or(hits.len() as u64);
+    let zero_hits_reason = if hits.is_empty() && total == 0 {
+        extract_zero_hits_diagnostic(&raw, cfg, &sources, "code")
+    } else {
+        None
+    };
+
+    Ok(DefResponse {
+        symbol: cleaned.to_string(),
+        kind_filter: kind_clean.map(ToString::to_string),
+        lang_filter: lang_clean.map(ToString::to_string),
+        group: req.group.unwrap_or("all").to_string(),
+        took_ms,
+        total,
+        hits,
+        zero_hits_reason,
+    })
+}
+
+pub(crate) fn def_response_to_json(resp: &DefResponse) -> Value {
+    let hits_json: Vec<_> = resp
+        .hits
+        .iter()
+        .map(|h| {
+            json!({
+                "index": h.index,
+                "doc_id": h.doc_id,
+                "cite": h.cite,
+                "target": h.target_key,
+                "target_name": h.target_name,
+                "group": h.group,
+                "format": h.format,
+                "path": h.rel_path,
+                "abs_path": h.abs_path,
+                "name": h.name,
+                "kind": h.kind,
+                "language": h.language,
+                "lines": h.lines,
+                "score": h.score,
+                "code": h.code,
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "ok": true,
+        "symbol": resp.symbol,
+        "kind": resp.kind_filter,
+        "lang": resp.lang_filter,
+        "group": resp.group,
+        "took_ms": resp.took_ms,
+        "total": resp.total,
+        "hits": hits_json,
+    });
+    if let Some(ref diag) = resp.zero_hits_reason {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("zero_hits_reason".to_string(), json!(diag.reason));
+            if let Some(ref detail) = diag.detail {
+                obj.insert("zero_hits_hint".to_string(), json!(detail));
+            }
+            if !diag.suggested_prefixes.is_empty() {
+                obj.insert(
+                    "suggested_prefixes".to_string(),
+                    json!(diag.suggested_prefixes),
+                );
+            }
+        }
+    }
+    payload
+}
+
+pub(crate) fn format_def_text(resp: &DefResponse) -> String {
+    if resp.hits.is_empty() {
+        let mut filters = vec![format!("group={}", resp.group)];
+        if let Some(ref k) = resp.kind_filter {
+            filters.push(format!("kind={k}"));
+        }
+        if let Some(ref l) = resp.lang_filter {
+            filters.push(format!("lang={l}"));
+        }
+        let mut out = format!(
+            "No definitions found for '{}' ({}). Try dropping kind/lang filters, passing group='deps' for opt-in SDKs, or using kb_search with scope='code'.",
+            resp.symbol,
+            filters.join(", ")
+        );
+        if let Some(ref diag) = resp.zero_hits_reason {
+            out.push_str("\nzero_hits_reason: ");
+            out.push_str(&diag.reason);
+            if let Some(ref detail) = diag.detail {
+                out.push_str(" — ");
+                out.push_str(detail);
+            }
+            if !diag.suggested_prefixes.is_empty() {
+                out.push_str("\nsuggested_prefixes: ");
+                out.push_str(&diag.suggested_prefixes.join(", "));
+            }
+        }
+        return out;
+    }
+
+    let mut lines = vec![format!(
+        "Found {} definition(s) ({} total matches, {} ms) — cite path:lines when relying on a signature:",
+        resp.hits.len(),
+        resp.total,
+        resp.took_ms
+    )];
+    for (idx, h) in resp.hits.iter().enumerate() {
+        let base = if h.abs_path.is_empty() {
+            &h.rel_path
+        } else {
+            &h.abs_path
+        };
+        let loc = if h.lines.is_empty() {
+            base.clone()
+        } else {
+            format!("{base}:{}", h.lines)
+        };
+        let meta = match (
+            h.kind.is_empty(),
+            h.language.is_empty(),
+            h.format.is_empty(),
+        ) {
+            (false, false, _) => format!(" [{} · {}]", h.kind, h.language),
+            (false, true, false) => format!(" [{} · {}]", h.kind, h.format),
+            (false, true, true) => format!(" [{}]", h.kind),
+            (true, false, _) => format!(" [{}]", h.language),
+            (true, true, false) => format!(" [{}]", h.format),
+            (true, true, true) => String::new(),
+        };
+        let display_name = if h.name.is_empty() {
+            &resp.symbol
+        } else {
+            &h.name
+        };
+        lines.push(format!(
+            "{}. [{}] {}{} (score={:.3})",
+            idx + 1,
+            h.target_name,
+            display_name,
+            meta,
+            h.score
+        ));
+        lines.push(format!("   path: {loc}"));
+        if let Some(ref cite) = h.cite {
+            lines.push(format!("   cite: {cite}"));
+        }
+        if !h.code.is_empty() {
+            lines.push("   code:".to_string());
+            for sig_line in h.code.lines() {
+                lines.push(format!("     {sig_line}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3405,5 +4137,276 @@ default_included = false
         assert!(json_without_diag.get("zero_hits_reason").is_none());
         assert!(json_without_diag.get("zero_hits_hint").is_none());
         assert!(json_without_diag.get("suggested_prefixes").is_none());
+    }
+
+    #[test]
+    fn code_search_boosts_top_level_ast_symbol_name_and_impl() {
+        let cfg = test_config();
+        let info = analyze_query("build_autoindex_cmd", &cfg);
+        let dsl = build_search_body("build_autoindex_cmd", &info, 6, "bm25", "code", true, false);
+        let dsl_str = dsl.to_string();
+        assert!(
+            dsl_str.contains("\"name\":{\"boost\"")
+                || dsl_str.contains("\"name\":{\"case_insensitive\""),
+            "expected top-level AST symbol `name` keyword boost in code search DSL, got: {dsl_str}"
+        );
+        assert!(
+            dsl_str.contains("impl^"),
+            "expected AST `impl` text field in code search DSL, got: {dsl_str}"
+        );
+        let src_fields = dsl.get("_source").and_then(Value::as_array).unwrap();
+        for required in ["name", "kind", "language", "impl"] {
+            assert!(
+                src_fields.contains(&json!(required)),
+                "_source must request AST symbol field '{required}'"
+            );
+        }
+
+        // Verify `normalize_hits` resolves an AST symbol record (which has `code`/`impl` and no `body`)
+        // with exact `start_line-end_line` and byte-exact `xerj://...&f=code` citation.
+        let ast_raw = json!({
+            "hits": {
+                "total": { "value": 1, "relation": "eq" },
+                "hits": [{
+                    "_index": "kb-docs-v1",
+                    "_id": "ast-sym-1",
+                    "_score": 182.4,
+                    "_source": {
+                        "ax_path": "autoloop/xerj_hub.py",
+                        "ax_format": "py",
+                        "ax_locator": "code:1919:build_autoindex_cmd",
+                        "title": "build_autoindex_cmd",
+                        "name": "build_autoindex_cmd",
+                        "kind": "function",
+                        "language": "python",
+                        "start_line": 1919,
+                        "end_line": 1962,
+                        "code": "def build_autoindex_cmd(binary: str) -> list[str]:",
+                        "impl": "def build_autoindex_cmd(binary: str) -> list[str]:\n    return [binary]"
+                    }
+                }]
+            }
+        });
+        let hits = normalize_hits(&ast_raw, &cfg, 240);
+        assert_eq!(hits.len(), 1);
+        let h0 = hits.first().unwrap();
+        assert_eq!(h0.lines, "1919-1962");
+        assert_eq!(
+            h0.cite.as_deref(),
+            Some("xerj://kb-docs-v1/ast-sym-1#b=0-50&f=code")
+        );
+    }
+
+    #[test]
+    fn def_query_handles_qualified_identifiers_kind_lang_dedup_and_firewall_negative_controls() {
+        assert_eq!(
+            split_qualified_symbol("`Sift::furnish()`"),
+            (Some("Sift"), "furnish")
+        );
+        assert_eq!(
+            split_qualified_symbol("pkg.Client.send"),
+            (Some("pkg.Client"), "send")
+        );
+        assert_eq!(
+            split_qualified_symbol("euler angles to rotation"),
+            (None, "euler angles to rotation")
+        );
+
+        let dsl = build_def_body("`Sift::furnish()`", Some("fn"), Some("rs"), 20);
+        let dsl_str = dsl.to_string();
+        assert!(dsl_str.contains("\"value\":\"furnish\""));
+        assert!(dsl_str.contains("\"query\":\"Sift\""));
+        assert!(dsl_str.contains("\"code:\""));
+        assert!(dsl_str.contains("\"function\""));
+        assert!(dsl_str.contains("\"method\""));
+        assert!(dsl_str.contains("\"rust\""));
+
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+exclude = []
+
+[[groups]]
+key = "code"
+label = "Code"
+
+[[groups]]
+key = "deps"
+label = "Reference SDKs"
+
+[[sources]]
+key = "core_code"
+name = "Core Code"
+path = "/tmp/core"
+prefix = "kb-code"
+group = "code"
+default_included = true
+exclude = ["payroll/**"]
+
+[[sources]]
+key = "deps_cf"
+name = "Cloudflare SDK"
+path = "/tmp/deps/cf"
+prefix = "kb-deps-cf"
+group = "deps"
+default_included = false
+"#,
+            Path::new("def_ctrl.toml"),
+        )
+        .unwrap();
+
+        // Negative-Control Pair 1: Opt-in `deps` source is excluded from default resolution,
+        // and included ONLY when `group="deps"`, `target="deps_cf"`, or `include_non_default=true`.
+        let default_srcs = resolve_prefixes(&cfg, None, None, false).unwrap();
+        assert_eq!(default_srcs.len(), 1);
+        assert_eq!(default_srcs.first().unwrap().key, "core_code");
+
+        let deps_srcs = resolve_prefixes(&cfg, None, Some("deps"), true).unwrap();
+        assert_eq!(deps_srcs.len(), 1);
+        assert_eq!(deps_srcs.first().unwrap().key, "deps_cf");
+
+        // Negative-Control Pair 2: Secret files (`prod.env`, `my_secret_helper.rs`), per-source
+        // excluded paths (`payroll/bonus.rs`), and traversal paths (`../escape.rs`) MUST be dropped
+        // by `normalize_def_hits`, while valid AST definitions preserve multi-line signatures & deduplicate!
+        let sig = "pub fn furnish(\n    width: usize,\n    depth: usize,\n) -> Self";
+        let raw_resp = json!({
+            "took": 7,
+            "hits": {
+                "total": { "value": 7, "relation": "eq" },
+                "hits": [
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "blocked-env",
+                        "_score": 300.0,
+                        "_source": {
+                            "ax_path": "prod.env",
+                            "ax_format": "rs",
+                            "name": "furnish",
+                            "start_line": 1,
+                            "code": "API_KEY=leaked"
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "blocked-secret",
+                        "_score": 290.0,
+                        "_source": {
+                            "ax_path": "src/my_secret_helper.rs",
+                            "ax_format": "rs",
+                            "name": "furnish",
+                            "start_line": 5,
+                            "code": "pub fn furnish_secret() {}"
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "blocked-excl",
+                        "_score": 280.0,
+                        "_source": {
+                            "ax_path": "payroll/bonus.rs",
+                            "ax_format": "rs",
+                            "name": "furnish",
+                            "start_line": 10,
+                            "code": "pub fn furnish_payroll() {}"
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "blocked-traversal",
+                        "_score": 270.0,
+                        "_source": {
+                            "ax_path": "../outside/escape.rs",
+                            "ax_format": "rs",
+                            "name": "furnish",
+                            "start_line": 12,
+                            "code": "pub fn furnish_escape() {}"
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "good-ast-42",
+                        "_score": 195.5,
+                        "_source": {
+                            "ax_path": "src/sift.rs",
+                            "ax_format": "rs",
+                            "ax_locator": "code:42:furnish",
+                            "name": "furnish",
+                            "kind": "function",
+                            "language": "rust",
+                            "start_line": 42,
+                            "end_line": 58,
+                            "code": sig
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "dup-loc-42",
+                        "_score": 92.0,
+                        "_source": {
+                            "ax_path": "src/sift.rs",
+                            "ax_format": "rs",
+                            "name": "furnish",
+                            "start_line": 42,
+                            "end_line": 42,
+                            "defs": "pub fn furnish"
+                        }
+                    },
+                    {
+                        "_index": "kb-code-docs",
+                        "_id": "distinct-loc-120",
+                        "_score": 88.0,
+                        "_source": {
+                            "ax_path": "src/sift.rs",
+                            "ax_format": "rs",
+                            "ax_locator": "code:120:furnish_with_seed",
+                            "name": "furnish_with_seed",
+                            "kind": "method",
+                            "language": "rust",
+                            "start_line": 120,
+                            "end_line": 131,
+                            "code": "pub fn furnish_with_seed(seed: u64) -> Self"
+                        }
+                    }
+                ]
+            }
+        });
+
+        let defs = normalize_def_hits(&raw_resp, &cfg, 5);
+        assert_eq!(
+            defs.len(),
+            2,
+            "expected 4 blocked + 1 deduped, leaving 2 valid defs"
+        );
+        let d0 = defs.first().unwrap();
+        assert_eq!(d0.name, "furnish");
+        assert_eq!(d0.kind, "function");
+        assert_eq!(d0.language, "rust");
+        assert_eq!(d0.lines, "42-58");
+        assert_eq!(d0.code, sig);
+        assert_eq!(
+            d0.cite.as_deref(),
+            Some(format!("xerj://kb-code-docs/good-ast-42#b=0-{}&f=code", sig.len()).as_str())
+        );
+        let d1 = defs.get(1).unwrap();
+        assert_eq!(d1.lines, "120-131");
+
+        let formatted = format_def_text(&DefResponse {
+            symbol: "Sift::furnish".to_string(),
+            kind_filter: Some("fn".to_string()),
+            lang_filter: Some("rs".to_string()),
+            group: "all".to_string(),
+            took_ms: 7,
+            total: 7,
+            hits: defs,
+            zero_hits_reason: None,
+        });
+        assert!(formatted.contains("[Core Code] furnish [function · rust]"));
+        assert!(formatted.contains("path: /tmp/core/src/sift.rs:42-58"));
+        assert!(formatted.contains("     pub fn furnish(\n         width: usize,"));
+        assert!(!formatted.contains("API_KEY"));
+        assert!(!formatted.contains("payroll"));
     }
 }

@@ -22,7 +22,7 @@ When pointing Claude Code, Cursor, Codex, or Antigravity at a machine holding **
 | Guarantee | What `kbwall` Enforces |
 | :--- | :--- |
 | **Air-Gapped by Construction** | Ships with **zero TLS libraries** and restricts traffic to loopback HTTP (`127.0.0.1` / `localhost` / `::1`) by default — architecturally incapable of phoning home or submitting outbound PRs. |
-| **Compile-Time Read-Only MCP** | Exposes only **3 read-only tools** (`kb_search`, `kb_status`, optional `kb_read`). Its HTTP client only exposes `GET` and `POST .../_search` (no `PUT`, `DELETE`, or `/_bulk`). |
+| **Compile-Time Read-Only MCP** | Exposes only **4 read-only tools** (`kb_search`, `kb_def`, `kb_status`, optional `kb_read`). Its HTTP client only exposes `GET` and `POST .../_search` (no `PUT`, `DELETE`, or `/_bulk`). |
 | **Immutable Secret Exclusions** | Always blocks `.env`, `.env.*`, `*.key`, `*.pem`, `*secret*`, `*credential*`, `*token*.json`, SSH keys, and `*.sqlite*` across both `kbwall sync` and `kb_read` (canonicalized anti-symlink confinement). |
 | **Multilingual + First-Class Offline CJK** | Native Unicode word tokenization + fuzzy fallback for English & European/non-Latin languages; when CJK characters appear, automatically activates an embedded 88 KB offline table covering **all 20,992 BMP CJK ideographs** (`U+4E00..=U+9FFF`) for Simplified↔Traditional folding, homophone pinyin correction, and statutory clause variants (`第3条` ↔ `第三条`) identically on macOS, Linux, and Windows. |
 | **Multi-Vault Noise Control** | Organize dozens of folders into domain `groups`, filter `scope = "docs" | "code" | "all"`, and keep chat/inbox folders opt-in (`default_included = false`). |
@@ -72,8 +72,9 @@ codex mcp add kbwall -- ~/.local/bin/kbwall mcp
 ## Exposed MCP Tools (Strictly Read-Only)
 
 1. **`kb_search`**: Search across configured sources with `query`, `scope` (`docs` / `code` / `all`), `group`, `target`, `limit` (`1..=15`), and `mode` (`bm25` / `hybrid` with filter pushdown into every sub-query leg and automatic BM25 fallback). Returns exact file paths, line ranges, PDF page numbers (`p.211/257`), canonical `xerj://` evidence handles (`cite`), and snippets.
-2. **`kb_status`**: Inspect local engine health, total indexed passages, domain groups, and configured source paths.
-3. **`kb_read`** *(disable via `security.allow_passage_read = false`)*: Read a bounded slice of lines (default max 80) from a whitelisted file inside configured `[[sources]]` directories. Canonicalizes paths to block `..` traversal, symlink escapes, binary files, and built-in/custom secret exclusion globs.
+2. **`kb_def`**: Go-to-definition across indexed local codebases and opt-in reference SDKs (`default_included = false`, e.g. `group = "deps"`). Resolves exact identifiers (`build_autoindex_cmd`, `Sift::furnish`) or capability phrases with optional `kind` and `lang` filters into multi-line AST signatures, deduplicated `file:start_line-end_line` locations, and `xerj://` evidence handles.
+3. **`kb_status`**: Inspect local engine health, total indexed passages, domain groups, and configured source paths.
+4. **`kb_read`** *(disable via `security.allow_passage_read = false`)*: Read a bounded slice of lines (default max 80) from a whitelisted file inside configured `[[sources]]` directories. Canonicalizes paths to block `..` traversal, symlink escapes, binary files, and built-in/custom secret exclusion globs.
 
 ---
 
@@ -97,6 +98,7 @@ xerj://<percent_encoded_index>/<percent_encoded_doc_id>#b=<byte_start>-<byte_end
 kbwall check                                # Validate kb.toml, loopback policy, and source directories
 kbwall status [--json]                      # Show engine health and per-source indexed passage counts
 kbwall search "query" [--scope docs|code|all] [--group <g>] [--target <t>] [--limit 8] [--json]
+kbwall def "Symbol" [--kind fn|struct|...] [--lang rs|py|ts|...] [--group <g>] [--target <t>] [-k 5] [--json]
 kbwall read /path/to/doc.md --start-line 1 --end-line 40
 kbwall sync [--target <key>] [--group <g>] [--dry-run] [--json]
 kbwall mcp [--config /path/to/kb.toml]      # Run read-only stdio MCP server

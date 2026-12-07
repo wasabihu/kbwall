@@ -168,9 +168,11 @@ impl SourceConfig {
 
 fn is_code_bearing_group(group: &str) -> bool {
     let lower = group.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "code" | "codebase" | "codebases")
+    matches!(lower.as_str(), "code" | "codebase" | "codebases" | "deps")
         || lower.starts_with("code-")
         || lower.starts_with("code_")
+        || lower.starts_with("deps-")
+        || lower.starts_with("deps_")
 }
 
 fn is_code_bearing_plan(plan: &str) -> bool {
@@ -1233,6 +1235,14 @@ path = "/tmp"
 prefix = "kb-plan"
 group = "general"
 plan = "code-and-docs"
+
+[[sources]]
+key = "deps_repo"
+name = "Upstream Deps"
+path = "/tmp"
+prefix = "kb-deps"
+group = "deps"
+default_included = false
 "#,
             Path::new("analyzer.toml"),
         )
@@ -1244,6 +1254,7 @@ plan = "code-and-docs"
         assert!(!by_key("code_opt_out").uses_code_analyzer());
         assert!(by_key("mixed_opt_in").uses_code_analyzer());
         assert!(by_key("plan_code").uses_code_analyzer());
+        assert!(by_key("deps_repo").uses_code_analyzer());
 
         for bad in ["unknown", "--evil", "code;rm -rf /"] {
             let bad_toml = format!(
