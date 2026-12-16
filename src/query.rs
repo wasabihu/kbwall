@@ -178,8 +178,12 @@ pub(crate) struct EngineStatus {
     pub(crate) ok: bool,
     pub(crate) url: String,
     pub(crate) total_docs: u64,
+    pub(crate) indices_error: Option<String>,
     pub(crate) sources: Vec<SourceStatus>,
 }
+
+const STATUS_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+const STATUS_INDICES_TIMEOUT: Duration = Duration::from_secs(12);
 
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_QUERY_BYTES: usize = 2048;
@@ -2321,15 +2325,27 @@ pub(crate) fn execute_search(
 }
 
 pub(crate) fn fetch_status(cfg: &KbConfig, client: &ReadOnlyHttpClient) -> EngineStatus {
-    let ok = client.health_check(Duration::from_secs(2));
-    let indices: Vec<Value> = if ok {
-        client
-            .get_json("/_cat/indices?format=json", Duration::from_secs(3))
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
+    fetch_status_with_timeouts(cfg, client, STATUS_HEALTH_TIMEOUT, STATUS_INDICES_TIMEOUT)
+}
+
+fn fetch_status_with_timeouts(
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    health_timeout: Duration,
+    indices_timeout: Duration,
+) -> EngineStatus {
+    let ok = client.health_check(health_timeout);
+    let (indices, indices_error): (Vec<Value>, Option<String>) = if ok {
+        match client.get_json("/_cat/indices?format=json", indices_timeout) {
+            Ok(Value::Array(arr)) => (arr, None),
+            Ok(_) => (
+                Vec::new(),
+                Some("unexpected non-array /_cat/indices payload".to_string()),
+            ),
+            Err(err) => (Vec::new(), Some(err)),
+        }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     let mut docs_by_owner: std::collections::HashMap<&str, u64> =
@@ -2374,6 +2390,7 @@ pub(crate) fn fetch_status(cfg: &KbConfig, client: &ReadOnlyHttpClient) -> Engin
         ok,
         url: client.url().to_string(),
         total_docs,
+        indices_error,
         sources,
     }
 }
@@ -2510,23 +2527,38 @@ pub(crate) fn format_search_text(resp: &SearchResponse) -> String {
 }
 
 pub(crate) fn format_status_text(st: &EngineStatus) -> String {
-    let state = if st.ok { "online" } else { "offline" };
-    let mut lines = vec![format!(
-        "Engine: {} ({}) · Total indexed passages: {}",
-        st.url, state, st.total_docs
-    )];
+    let header = if !st.ok {
+        format!(
+            "Engine: {} (offline) · Total indexed passages: {}",
+            st.url, st.total_docs
+        )
+    } else if let Some(ref err) = st.indices_error {
+        format!("Engine: {} (online, index stats unavailable: {err})", st.url)
+    } else {
+        format!(
+            "Engine: {} (online) · Total indexed passages: {}",
+            st.url, st.total_docs
+        )
+    };
+    let stats_unavailable = st.ok && st.indices_error.is_some();
+    let mut lines = vec![header];
     for s in &st.sources {
         if !s.exists && s.docs == 0 {
             continue;
         }
         let flag = if s.default_included { "" } else { " (opt-in)" };
+        let docs_label = if stats_unavailable {
+            "unknown docs".to_string()
+        } else {
+            format!("{} docs", s.docs)
+        };
         lines.push(format!(
-            "- {} | {} [{}]{} | {} docs | {}",
+            "- {} | {} [{}]{} | {} | {}",
             s.key,
             s.name,
             s.group_label,
             flag,
-            s.docs,
+            docs_label,
             s.path.display()
         ));
     }
@@ -4408,5 +4440,200 @@ default_included = false
         assert!(formatted.contains("     pub fn furnish(\n         width: usize,"));
         assert!(!formatted.contains("API_KEY"));
         assert!(!formatted.contains("payroll"));
+    }
+
+    #[test]
+    fn fetch_status_surfaces_indices_error_instead_of_false_zero_docs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                if req.starts_with("GET /_cat/indices") {
+                    let body = r#"{"error":"busy"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(stream.write_all(resp.as_bytes()));
+                } else {
+                    let body = r#"{"status":"ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(stream.write_all(resp.as_bytes()));
+                }
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+[[sources]]
+key = "notes"
+name = "Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "default"
+"#
+            ),
+            Path::new("test.toml"),
+        )
+        .expect("parse cfg");
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let st = fetch_status(&cfg, &client);
+        handle.join().expect("server thread");
+
+        assert!(st.ok, "health check succeeded so engine should be online");
+        let rendered = format_status_text(&st);
+        assert!(
+            rendered.contains("index stats unavailable"),
+            "must surface indices fetch failure instead of silent 0 docs, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("Total indexed passages: 0"),
+            "must not claim 0 passages when /_cat/indices failed, got:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("| 0 docs |"),
+            "must not claim 0 docs per source when /_cat/indices failed, got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("| unknown docs |"),
+            "source line should show unknown docs when /_cat/indices failed, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn fetch_status_handles_timeout_non_array_and_healthy_counts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 1. Timeout on /_cat/indices -> surfaces error instead of false 0 docs
+        let listener_slow = TcpListener::bind("127.0.0.1:0").expect("bind slow");
+        let port_slow = listener_slow.local_addr().expect("addr").port();
+        let h_slow = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener_slow.accept().expect("accept");
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                if req.starts_with("GET /_cat/indices") {
+                    thread::sleep(Duration::from_millis(350));
+                }
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        let cfg_slow = KbConfig::parse_toml(
+            &format!(
+                "[engine]\nurl = \"http://127.0.0.1:{port_slow}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+            ),
+            Path::new("slow.toml"),
+        )
+        .expect("parse slow");
+        let st_slow = fetch_status_with_timeouts(
+            &cfg_slow,
+            &ReadOnlyHttpClient::new(cfg_slow.endpoint.clone()),
+            Duration::from_secs(1),
+            Duration::from_millis(120),
+        );
+        h_slow.join().expect("join slow");
+        assert!(st_slow.ok);
+        assert!(st_slow.indices_error.is_some());
+        let txt_slow = format_status_text(&st_slow);
+        assert!(txt_slow.contains("index stats unavailable"));
+        assert!(txt_slow.contains("| unknown docs |"));
+        assert!(!txt_slow.contains("| 0 docs |"));
+
+        // 2. Non-array JSON on /_cat/indices -> surfaces error
+        let listener_obj = TcpListener::bind("127.0.0.1:0").expect("bind obj");
+        let port_obj = listener_obj.local_addr().expect("addr").port();
+        let h_obj = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener_obj.accept().expect("accept");
+                let mut buf = [0u8; 1024];
+                drop(stream.read(&mut buf));
+                let body = r#"{"unexpected":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        let cfg_obj = KbConfig::parse_toml(
+            &format!(
+                "[engine]\nurl = \"http://127.0.0.1:{port_obj}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+            ),
+            Path::new("obj.toml"),
+        )
+        .expect("parse obj");
+        let st_obj = fetch_status(&cfg_obj, &ReadOnlyHttpClient::new(cfg_obj.endpoint.clone()));
+        h_obj.join().expect("join obj");
+        assert!(st_obj.ok);
+        assert!(
+            st_obj
+                .indices_error
+                .as_deref()
+                .is_some_and(|e| e.contains("non-array"))
+        );
+
+        // 3. Healthy array response -> aggregates docs accurately
+        let listener_ok = TcpListener::bind("127.0.0.1:0").expect("bind ok");
+        let port_ok = listener_ok.local_addr().expect("addr").port();
+        let h_ok = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener_ok.accept().expect("accept");
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                let body = if req.starts_with("GET /_cat/indices") {
+                    r#"[{"index":"kb-notes-docs","docs.count":"42"}]"#
+                } else {
+                    r#"{"ok":true}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+        let cfg_ok = KbConfig::parse_toml(
+            &format!(
+                "[engine]\nurl = \"http://127.0.0.1:{port_ok}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+            ),
+            Path::new("ok.toml"),
+        )
+        .expect("parse ok");
+        let st_ok = fetch_status(&cfg_ok, &ReadOnlyHttpClient::new(cfg_ok.endpoint.clone()));
+        h_ok.join().expect("join ok");
+        assert!(st_ok.ok);
+        assert!(st_ok.indices_error.is_none());
+        assert_eq!(st_ok.total_docs, 42);
+        let txt_ok = format_status_text(&st_ok);
+        assert!(txt_ok.contains("Total indexed passages: 42"));
+        assert!(txt_ok.contains("| 42 docs |"));
     }
 }

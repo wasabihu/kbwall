@@ -282,12 +282,18 @@ fn cmd_status(cfg: &KbConfig, args: &[String]) -> i32 {
                 })
             })
             .collect();
-        let payload = json!({
+        let mut payload = json!({
             "ok": st.ok,
+            "indices_ok": st.ok && st.indices_error.is_none(),
             "url": st.url,
             "total_docs": st.total_docs,
             "sources": srcs,
         });
+        if let Some(ref err) = st.indices_error {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("indices_error".to_string(), json!(err));
+            }
+        }
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
             println!("{s}");
         }
