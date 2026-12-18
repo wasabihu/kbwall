@@ -131,7 +131,7 @@ kbwall setup [--name kbwall] [--mcp-file <path>]
 
 ## Security Audits & Commercial Support
 
-Need an independent pre-launch security review for your SaaS, multi-tenant auth/RLS boundaries, or AI/MCP agent stack? I offer fixed-scope **48-hour async written security audits** (zero calls, redacted PoCs, and optional merge-ready patches): [wasabihu.github.io/blog/audit](https://wasabihu.github.io/blog/audit/) · [All open-source & commercial work](https://wasabihu.github.io/blog/work/).
+Need an independent security review for your SaaS, multi-tenant auth/RLS boundaries, local daemon, or AI/MCP agent stack? I offer **100% async written AppSec reviews** — starting with a **`$199` 48-hour single-surface trial check** (100% credited to Month 1), ongoing **`$299` / `$599/mo`** cancel-anytime guard, a **`$599` one-off deep audit** with merge-ready patches, or a **Free OSS Security Clinic** (zero calls): [wasabihu.github.io/blog/audit](https://wasabihu.github.io/blog/audit/) · [All open-source & commercial work](https://wasabihu.github.io/blog/work/).
 
 ## License
 

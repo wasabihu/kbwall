@@ -107,7 +107,7 @@ xerj://<percent_encoded_index>/<percent_encoded_doc_id>#b=<byte_start>-<byte_end
 
 ## 上线前安全审计与商业支持
 
-如果你的 SaaS、多租户鉴权 / RLS 边界或 AI / MCP Agent 工具链需要上线前独立安全复核，我提供固定范围的 **48 小时纯文字异步安全审计**（免开会、脱敏 PoC 报告与可选可合入修复补丁）：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
+如果你的 SaaS、多租户鉴权 / RLS 边界、本地 Daemon 或 AI / MCP Agent 工具链需要独立安全复核，我提供 **100% 纯文字异步安全审计（免开会）**：`¥1,299` / `$199` 48 小时首单快检（可全额抵扣首月）、`$299` / `$599/月` 随时可退持续护航、`$599` 单次深度审计（含脱敏 PoC 与可合入修复补丁），以及免费开源安全义诊：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
 
 ## 安全与开源协议
 
