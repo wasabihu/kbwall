@@ -1069,9 +1069,6 @@ fn build_sidecar_wildcard_body(
                 "wildcard": { "title": { "value": pat, "case_insensitive": true, "boost": 3.5 } }
             }));
             should.push(json!({
-                "wildcard": { "text": { "value": pat, "case_insensitive": true, "boost": 2.5 } }
-            }));
-            should.push(json!({
                 "wildcard": { "ax_path": { "value": pat, "case_insensitive": true, "boost": 3.0 } }
             }));
         }
@@ -2967,7 +2964,7 @@ pub(crate) fn extract_zero_hits_diagnostic(
 }
 
 const INDEX_ROUTER_TTL_SECS: u64 = 120;
-const INDEX_ROUTER_CACHE_VERSION: u32 = 2;
+const INDEX_ROUTER_CACHE_VERSION: u32 = 3;
 
 static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3074,6 +3071,10 @@ pub(crate) struct SourceRouteEntry {
     /// Per-index subset of `concrete_indices` confirmed to map `body` as `semantic_text`.
     #[serde(default)]
     pub(crate) semantic_indices: Vec<String>,
+    /// Per-index subset of `concrete_indices` confirmed to have no analyzed `text`/`semantic_text`
+    /// field among `body`/`text`/`code`/`title` (pure tabular keyword sidecars such as CSV indices).
+    #[serde(default)]
+    pub(crate) keyword_only_indices: Vec<String>,
     /// `Verified` once `/_mapping` succeeded for all `concrete_indices` (or `concrete_indices` is empty).
     #[serde(default)]
     pub(crate) mapping_state: MappingProbeState,
@@ -3092,6 +3093,10 @@ impl SourceRouteEntry {
         } else {
             self.semantic_indices.iter().any(|s| s == idx_name)
         }
+    }
+
+    pub(crate) fn is_index_keyword_only(&self, idx_name: &str) -> bool {
+        self.keyword_only_indices.iter().any(|s| s == idx_name)
     }
 }
 
@@ -3115,6 +3120,16 @@ fn sanitize_entry_ownership(cfg: &KbConfig, entry: &mut SourceRouteEntry) -> boo
             && entry.concrete_indices.contains(idx)
     });
     if entry.semantic_indices.len() != orig_sem {
+        stripped = true;
+    }
+
+    let orig_kw = entry.keyword_only_indices.len();
+    entry.keyword_only_indices.retain(|idx| {
+        cfg.match_index_owner(idx)
+            .is_some_and(|owner| owner.key == entry.key)
+            && entry.concrete_indices.contains(idx)
+    });
+    if entry.keyword_only_indices.len() != orig_kw {
         stripped = true;
     }
 
@@ -3588,6 +3603,7 @@ impl IndexRouter {
                 has_ast_or_code: true,
                 has_semantic_body: false,
                 semantic_indices: Vec::new(),
+                keyword_only_indices: Vec::new(),
                 mapping_state: if is_empty {
                     MappingProbeState::Verified
                 } else {
@@ -3603,6 +3619,7 @@ impl IndexRouter {
         // so transient failures never lock `has_semantic_body = false`.
         if !need_mapping_indices.is_empty() {
             let mut sem_set: HashSet<String> = HashSet::new();
+            let mut kw_only_set: HashSet<String> = HashSet::new();
             let mut failed_mapping_indices: HashSet<String> = HashSet::new();
             for chunk in need_mapping_indices.chunks(32) {
                 let path = format!("/{}/_mapping", chunk.join(","));
@@ -3617,6 +3634,20 @@ impl IndexRouter {
                                         == Some("semantic_text");
                                     if is_sem {
                                         sem_set.insert(idx_name.clone());
+                                    }
+                                    let has_fts_text =
+                                        ["body", "text", "code", "title"].iter().any(|field| {
+                                            idx_val
+                                                .pointer(&format!(
+                                                    "/mappings/properties/{field}/type"
+                                                ))
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|t| {
+                                                    t == "text" || t == "semantic_text"
+                                                })
+                                        });
+                                    if !has_fts_text {
+                                        kw_only_set.insert(idx_name.clone());
                                     }
                                 }
                                 None => {
@@ -3642,6 +3673,12 @@ impl IndexRouter {
                         .concrete_indices
                         .iter()
                         .filter(|idx| sem_set.contains(*idx))
+                        .cloned()
+                        .collect();
+                    entry.keyword_only_indices = entry
+                        .concrete_indices
+                        .iter()
+                        .filter(|idx| kw_only_set.contains(*idx))
                         .cloned()
                         .collect();
                     entry.has_semantic_body = !entry.semantic_indices.is_empty();
@@ -4185,6 +4222,7 @@ fn resolve_routed_search_targets(
             if !code_only
                 && idx_name != docs_idx
                 && idx_name != code_idx
+                && (!entry.is_mapping_verified() || entry.is_index_keyword_only(&idx_name))
                 && !sidecar_indices.contains(&idx_name)
             {
                 sidecar_indices.push(idx_name.clone());
@@ -8070,6 +8108,7 @@ group = "law"
                     has_ast_or_code: true,
                     has_semantic_body: true,
                     semantic_indices: vec!["p-core-docs".to_string()],
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: vec![hash_symbol_lower("parse_toml")],
@@ -8082,6 +8121,7 @@ group = "law"
                     has_ast_or_code: true,
                     has_semantic_body: true,
                     semantic_indices: vec!["p-other-docs".to_string()],
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: vec![hash_symbol_lower("other_fn")],
@@ -8094,6 +8134,7 @@ group = "law"
                     has_ast_or_code: false,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: Vec::new(),
@@ -8698,11 +8739,16 @@ group = "kb"
                         "jiali-kb-docs".to_string(),
                         "jiali-kb-raw".to_string(),
                         "jiali-kb-works".to_string(),
+                        "jiali-kb-b20261208".to_string(),
                     ],
                     index_fingerprints: Vec::new(),
                     has_ast_or_code: false,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: vec![
+                        "jiali-kb-raw".to_string(),
+                        "jiali-kb-works".to_string(),
+                    ],
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: Vec::new(),
@@ -8718,6 +8764,7 @@ group = "kb"
                     has_ast_or_code: true,
                     has_semantic_body: true,
                     semantic_indices: vec!["wechat-jiali-docs".to_string()],
+                    keyword_only_indices: vec!["wechat-jiali-profiles-jiali".to_string()],
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: Vec::new(),
@@ -8729,8 +8776,14 @@ group = "kb"
         let t_all = resolve_routed_search_targets(&cfg, &jiali_only, "all", Some(&router));
         assert_eq!(
             t_all.all_indices,
-            vec!["jiali-kb-docs", "jiali-kb-raw", "jiali-kb-works"]
+            vec![
+                "jiali-kb-b20261208",
+                "jiali-kb-docs",
+                "jiali-kb-raw",
+                "jiali-kb-works"
+            ]
         );
+        // Full-text non-`-docs` index (`jiali-kb-b20261208`) MUST NOT enter the wildcard sidecar leg.
         assert_eq!(
             t_all.sidecar_indices,
             vec!["jiali-kb-raw", "jiali-kb-works"]
@@ -8738,7 +8791,12 @@ group = "kb"
         let t_docs = resolve_routed_search_targets(&cfg, &jiali_only, "docs", Some(&router));
         assert_eq!(
             t_docs.all_indices,
-            vec!["jiali-kb-docs", "jiali-kb-raw", "jiali-kb-works"]
+            vec![
+                "jiali-kb-b20261208",
+                "jiali-kb-docs",
+                "jiali-kb-raw",
+                "jiali-kb-works"
+            ]
         );
 
         let sc_info = analyze_query("漂亮真的没用吗", &cfg);
@@ -9008,6 +9066,7 @@ default_included = false
                     has_ast_or_code: false,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: false,
                     symbol_hashes: Vec::new(),
@@ -9025,6 +9084,7 @@ default_included = false
                     has_ast_or_code: false,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: false,
                     symbol_hashes: Vec::new(),
@@ -9101,6 +9161,7 @@ default_included = false
                     has_ast_or_code: true,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: false,
                     symbol_hashes: Vec::new(),
@@ -9113,6 +9174,7 @@ default_included = false
                     has_ast_or_code: true,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: false,
                     symbol_hashes: Vec::new(),
@@ -9125,6 +9187,7 @@ default_included = false
                     has_ast_or_code: false,
                     has_semantic_body: false,
                     semantic_indices: Vec::new(),
+                    keyword_only_indices: Vec::new(),
                     mapping_state: MappingProbeState::Verified,
                     symbols_scanned: false,
                     symbol_hashes: Vec::new(),
