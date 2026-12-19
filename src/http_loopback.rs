@@ -1,12 +1,15 @@
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB body cap
 const MAX_LINE_BYTES: usize = 8 * 1024; // 8 KiB per status/header/chunk line
 const MAX_HEADER_BYTES: usize = 64 * 1024; // 64 KiB total headers
 const MAX_HEADER_LINES: usize = 128;
+const MAX_IDLE_CONNS: usize = 4;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LoopbackEndpoint {
@@ -103,23 +106,7 @@ impl LoopbackEndpoint {
             .to_socket_addrs()
             .map_err(|e| format!("Failed to resolve '{}:{}': {e}", self.host, self.port))?
             .collect();
-        if addrs.is_empty() {
-            return Err(format!(
-                "No socket address resolved for '{}:{}'",
-                self.host, self.port
-            ));
-        }
-        if !self.allow_non_loopback {
-            for addr in &addrs {
-                if !addr.ip().is_loopback() {
-                    return Err(format!(
-                        "Blocked DNS/hosts resolution of '{}' to non-loopback IP {} (air-gap guard)",
-                        self.host,
-                        addr.ip()
-                    ));
-                }
-            }
-        }
+        verify_resolved_addrs(&addrs, &self.host, self.port, self.allow_non_loopback)?;
         Ok(addrs)
     }
 
@@ -190,11 +177,40 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     lower.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Compile-time read-only HTTP/1.1 client for XERJ / Elasticsearch-compatible loopback engines.
+fn verify_resolved_addrs(
+    addrs: &[SocketAddr],
+    host: &str,
+    port: u16,
+    allow_non_loopback: bool,
+) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("No socket address resolved for '{host}:{port}'"));
+    }
+    if !allow_non_loopback {
+        for addr in addrs {
+            if !addr.ip().is_loopback() {
+                return Err(format!(
+                    "Blocked DNS/hosts resolution of '{host}' to non-loopback IP {} (air-gap guard)",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct ClientPoolState {
+    idle_conns: Vec<TcpStream>,
+    resolved_cache: Option<(Instant, Vec<SocketAddr>)>,
+}
+
+/// Compile-time read-only HTTP/1.1 Keep-Alive client for XERJ / Elasticsearch-compatible loopback engines.
 /// Intentionally exposes ONLY `get_json` and `post_search_json` (no PUT/DELETE/bulk writes).
 #[derive(Debug, Clone)]
 pub(crate) struct ReadOnlyHttpClient {
     endpoint: LoopbackEndpoint,
+    pool: Arc<Mutex<ClientPoolState>>,
 }
 
 #[derive(Debug)]
@@ -209,9 +225,24 @@ impl std::fmt::Display for HttpStatusError {
     }
 }
 
+enum AttemptOutcome {
+    Response {
+        body: Vec<u8>,
+        reusable_stream: Option<TcpStream>,
+    },
+    StalePooledSocket,
+    Error {
+        err: HttpStatusError,
+        reusable_stream: Option<TcpStream>,
+    },
+}
+
 impl ReadOnlyHttpClient {
     pub(crate) fn new(endpoint: LoopbackEndpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            pool: Arc::new(Mutex::new(ClientPoolState::default())),
+        }
     }
 
     pub(crate) fn url(&self) -> &str {
@@ -260,6 +291,118 @@ impl ReadOnlyHttpClient {
         })
     }
 
+    fn resolve_addrs_cached(&self) -> Result<Vec<SocketAddr>, String> {
+        let now = Instant::now();
+        {
+            let guard = self
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_at, ref addrs)) = guard.resolved_cache {
+                if now.saturating_duration_since(cached_at) < DNS_CACHE_TTL && !addrs.is_empty() {
+                    verify_resolved_addrs(
+                        addrs,
+                        &self.endpoint.host,
+                        self.endpoint.port,
+                        self.endpoint.allow_non_loopback,
+                    )?;
+                    return Ok(addrs.clone());
+                }
+            }
+        }
+
+        match self.endpoint.resolve_addrs() {
+            Ok(fresh) => {
+                let mut guard = self
+                    .pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.resolved_cache = Some((Instant::now(), fresh.clone()));
+                Ok(fresh)
+            }
+            Err(err) => {
+                // Fail closed: purge cached addresses and any idle sockets on resolution/rebinding failure.
+                let mut guard = self
+                    .pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.resolved_cache = None;
+                guard.idle_conns.clear();
+                Err(err)
+            }
+        }
+    }
+
+    fn pop_idle_conn(&self) -> Option<TcpStream> {
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(stream) = guard.idle_conns.pop() {
+            if !self.endpoint.allow_non_loopback
+                && !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+            {
+                continue;
+            }
+            if is_idle_stream_usable(&stream) {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    fn return_idle_conn(&self, stream: TcpStream) {
+        if !self.endpoint.allow_non_loopback
+            && !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+        {
+            return;
+        }
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.idle_conns.len() < MAX_IDLE_CONNS {
+            guard.idle_conns.push(stream);
+        }
+    }
+
+    fn connect_fresh(
+        &self,
+        addrs: &[SocketAddr],
+        deadline: Instant,
+    ) -> Result<TcpStream, HttpStatusError> {
+        let mut last_err = String::new();
+        for addr in addrs {
+            if !self.endpoint.allow_non_loopback && !addr.ip().is_loopback() {
+                return Err(HttpStatusError {
+                    status: 0,
+                    body: format!(
+                        "Blocked connection to non-loopback IP {} (air-gap guard)",
+                        addr.ip()
+                    ),
+                });
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                last_err = "connect timed out".to_string();
+                break;
+            }
+            match TcpStream::connect_timeout(addr, rem) {
+                Ok(stream) => {
+                    drop(stream.set_nodelay(true));
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+        }
+        Err(HttpStatusError {
+            status: 0,
+            body: format!("Failed to connect to {}: {last_err}", self.endpoint.raw_url),
+        })
+    }
+
     fn send_request(
         &self,
         method: &str,
@@ -276,83 +419,209 @@ impl ReadOnlyHttpClient {
             });
         }
         let addrs = self
-            .endpoint
-            .resolve_addrs()
+            .resolve_addrs_cached()
             .map_err(|e| HttpStatusError { status: 0, body: e })?;
 
-        let mut last_err = String::new();
-        let mut connected: Option<TcpStream> = None;
-        for addr in addrs {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                last_err = "connect timed out".to_string();
-                break;
-            }
-            match TcpStream::connect_timeout(&addr, rem) {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
+        let req_bytes = build_request_bytes(method, full_path, &host_hdr, body);
+
+        if let Some(pooled) = self.pop_idle_conn() {
+            match execute_http_attempt(pooled, &req_bytes, deadline, true) {
+                AttemptOutcome::Response {
+                    body,
+                    reusable_stream,
+                } => {
+                    if let Some(s) = reusable_stream {
+                        self.return_idle_conn(s);
+                    }
+                    return Ok(body);
                 }
-                Err(e) => {
-                    last_err = e.to_string();
+                AttemptOutcome::Error {
+                    err,
+                    reusable_stream,
+                } => {
+                    if let Some(s) = reusable_stream {
+                        self.return_idle_conn(s);
+                    }
+                    return Err(err);
+                }
+                AttemptOutcome::StalePooledSocket => {
+                    // Stale idle socket closed/reset by server before response status line;
+                    // fall through to retry once on a fresh connection within `deadline`.
                 }
             }
         }
-        let mut stream = connected.ok_or_else(|| HttpStatusError {
-            status: 0,
-            body: format!("Failed to connect to {}: {last_err}", self.endpoint.raw_url),
-        })?;
 
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(HttpStatusError {
+        let fresh = self.connect_fresh(&addrs, deadline)?;
+        match execute_http_attempt(fresh, &req_bytes, deadline, false) {
+            AttemptOutcome::Response {
+                body,
+                reusable_stream,
+            } => {
+                if let Some(s) = reusable_stream {
+                    self.return_idle_conn(s);
+                }
+                Ok(body)
+            }
+            AttemptOutcome::Error {
+                err,
+                reusable_stream,
+            } => {
+                if let Some(s) = reusable_stream {
+                    self.return_idle_conn(s);
+                }
+                Err(err)
+            }
+            AttemptOutcome::StalePooledSocket => Err(HttpStatusError {
+                status: 0,
+                body: "Empty HTTP response from search engine".to_string(),
+            }),
+        }
+    }
+}
+
+fn build_request_bytes(
+    method: &str,
+    full_path: &str,
+    host_hdr: &str,
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    if let Some(payload) = body {
+        let req_head = format!(
+            "{method} {full_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: kbwall/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+            env!("CARGO_PKG_VERSION"),
+            payload.len()
+        );
+        let mut req_bytes = Vec::with_capacity(req_head.len().saturating_add(payload.len()));
+        req_bytes.extend_from_slice(req_head.as_bytes());
+        req_bytes.extend_from_slice(payload);
+        req_bytes
+    } else {
+        format!(
+            "{method} {full_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: kbwall/{}\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n",
+            env!("CARGO_PKG_VERSION")
+        )
+        .into_bytes()
+    }
+}
+
+fn is_idle_stream_usable(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let usable = match stream.peek(&mut probe) {
+        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
+        // Ok(0) = peer sent FIN; Ok(_) = unexpected unrequested bytes; other Err = dead socket.
+        _ => false,
+    };
+    if stream.set_nonblocking(false).is_err() {
+        return false;
+    }
+    usable
+}
+
+fn is_stale_socket_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn execute_http_attempt(
+    mut stream: TcpStream,
+    req_bytes: &[u8],
+    deadline: Instant,
+    is_reused: bool,
+) -> AttemptOutcome {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
                 status: 0,
                 body: "HTTP request timed out".to_string(),
-            });
+            },
+            reusable_stream: None,
+        };
+    }
+    if let Err(e) = stream.set_read_timeout(Some(rem)) {
+        if is_reused {
+            return AttemptOutcome::StalePooledSocket;
         }
-        stream
-            .set_read_timeout(Some(rem))
-            .map_err(|e| HttpStatusError {
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
                 status: 0,
                 body: format!("Failed to set read timeout: {e}"),
-            })?;
-        stream
-            .set_write_timeout(Some(rem))
-            .map_err(|e| HttpStatusError {
+            },
+            reusable_stream: None,
+        };
+    }
+    if let Err(e) = stream.set_write_timeout(Some(rem)) {
+        if is_reused {
+            return AttemptOutcome::StalePooledSocket;
+        }
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
                 status: 0,
                 body: format!("Failed to set write timeout: {e}"),
-            })?;
-
-        let req_head = if let Some(payload) = body {
-            format!(
-                "{method} {full_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: kbwall/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                env!("CARGO_PKG_VERSION"),
-                payload.len()
-            )
-        } else {
-            format!(
-                "{method} {full_path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: kbwall/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-                env!("CARGO_PKG_VERSION")
-            )
+            },
+            reusable_stream: None,
         };
+    }
 
-        let write_result = if let Some(payload) = body {
-            let mut req_bytes = Vec::with_capacity(req_head.len().saturating_add(payload.len()));
-            req_bytes.extend_from_slice(req_head.as_bytes());
-            req_bytes.extend_from_slice(payload);
-            stream.write_all(&req_bytes)
-        } else {
-            stream.write_all(req_head.as_bytes())
-        };
-        write_result
-            .and_then(|()| stream.flush())
-            .map_err(|e| HttpStatusError {
+    if let Err(e) = stream.write_all(req_bytes).and_then(|()| stream.flush()) {
+        if is_reused && is_stale_socket_io_error(&e) {
+            return AttemptOutcome::StalePooledSocket;
+        }
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
                 status: 0,
                 body: format!("HTTP write failed: {e}"),
-            })?;
-
-        read_http_response(stream, deadline)
+            },
+            reusable_stream: None,
+        };
     }
+
+    read_http_response(stream, deadline, is_reused)
+}
+
+enum LineReadError {
+    Io(io::Error, usize),
+    Protocol(HttpStatusError),
+}
+
+fn read_line_raw<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Result<Option<String>, LineReadError> {
+    if Instant::now() >= deadline {
+        return Err(LineReadError::Protocol(HttpStatusError {
+            status: 0,
+            body: "HTTP response read timed out".to_string(),
+        }));
+    }
+    let mut buf = Vec::with_capacity(128);
+    let n = match reader
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)
+    {
+        Ok(n) => n,
+        Err(e) => return Err(LineReadError::Io(e, buf.len())),
+    };
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(LineReadError::Protocol(HttpStatusError {
+            status: 0,
+            body: format!("HTTP line exceeded safety cap ({max_bytes} bytes)"),
+        }));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn read_line_limited<R: BufRead>(
@@ -360,59 +629,88 @@ fn read_line_limited<R: BufRead>(
     max_bytes: usize,
     deadline: Instant,
 ) -> Result<Option<String>, HttpStatusError> {
-    if Instant::now() >= deadline {
-        return Err(HttpStatusError {
-            status: 0,
-            body: "HTTP response read timed out".to_string(),
-        });
-    }
-    let mut buf = Vec::with_capacity(128);
-    let n = reader
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| HttpStatusError {
+    read_line_raw(reader, max_bytes, deadline).map_err(|err| match err {
+        LineReadError::Io(e, _) => HttpStatusError {
             status: 0,
             body: format!("Failed to read HTTP line: {e}"),
-        })?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err(HttpStatusError {
-            status: 0,
-            body: format!("HTTP line exceeded safety cap ({max_bytes} bytes)"),
-        });
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+        },
+        LineReadError::Protocol(p) => p,
+    })
 }
 
-fn read_http_response(stream: TcpStream, deadline: Instant) -> Result<Vec<u8>, HttpStatusError> {
+fn read_http_response(stream: TcpStream, deadline: Instant, is_reused: bool) -> AttemptOutcome {
     let mut reader = BufReader::new(stream);
-    let Some(status_line) = read_line_limited(&mut reader, MAX_LINE_BYTES, deadline)? else {
-        return Err(HttpStatusError {
-            status: 0,
-            body: "Empty HTTP response from search engine".to_string(),
-        });
+    let status_line = match read_line_raw(&mut reader, MAX_LINE_BYTES, deadline) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            if is_reused {
+                return AttemptOutcome::StalePooledSocket;
+            }
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: "Empty HTTP response from search engine".to_string(),
+                },
+                reusable_stream: None,
+            };
+        }
+        Err(LineReadError::Io(e, bytes_read)) => {
+            if is_reused && bytes_read == 0 && is_stale_socket_io_error(&e) {
+                return AttemptOutcome::StalePooledSocket;
+            }
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: format!("Failed to read HTTP line: {e}"),
+                },
+                reusable_stream: None,
+            };
+        }
+        Err(LineReadError::Protocol(err)) => {
+            return AttemptOutcome::Error {
+                err,
+                reusable_stream: None,
+            };
+        }
     };
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| HttpStatusError {
-            status: 0,
-            body: format!("Malformed HTTP status line: '{}'", status_line.trim()),
-        })?;
+
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let Some(status) = parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
+                status: 0,
+                body: format!("Malformed HTTP status line: '{}'", status_line.trim()),
+            },
+            reusable_stream: None,
+        };
+    };
+    let is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
 
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
     let mut header_bytes = 0usize;
     let mut header_lines = 0usize;
     loop {
-        let Some(line) = read_line_limited(&mut reader, MAX_LINE_BYTES, deadline)? else {
-            return Err(HttpStatusError {
-                status: 0,
-                body: "Premature EOF while reading HTTP response headers".to_string(),
-            });
+        let line = match read_line_limited(&mut reader, MAX_LINE_BYTES, deadline) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return AttemptOutcome::Error {
+                    err: HttpStatusError {
+                        status: 0,
+                        body: "Premature EOF while reading HTTP response headers".to_string(),
+                    },
+                    reusable_stream: None,
+                };
+            }
+            Err(err) => {
+                return AttemptOutcome::Error {
+                    err,
+                    reusable_stream: None,
+                };
+            }
         };
         if line == "\r\n" || line == "\n" {
             break;
@@ -420,66 +718,123 @@ fn read_http_response(stream: TcpStream, deadline: Instant) -> Result<Vec<u8>, H
         header_lines += 1;
         header_bytes = header_bytes.saturating_add(line.len());
         if header_lines > MAX_HEADER_LINES || header_bytes > MAX_HEADER_BYTES {
-            return Err(HttpStatusError {
-                status: 0,
-                body: "HTTP response headers exceeded safety limit".to_string(),
-            });
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: "HTTP response headers exceeded safety limit".to_string(),
+                },
+                reusable_stream: None,
+            };
         }
         if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
+            let key = k.trim();
             let val = v.trim();
-            if key == "content-length" {
+            if key.eq_ignore_ascii_case("content-length") {
                 if let Ok(len) = val.parse::<usize>() {
                     content_length = Some(len);
                 }
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
                 chunked = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        connection_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        connection_keep_alive = true;
+                    }
+                }
             }
         }
     }
 
-    let body = if chunked {
-        read_chunked_body(&mut reader, deadline)?
+    let (body, cleanly_framed) = if chunked {
+        match read_chunked_body(&mut reader, deadline) {
+            Ok(b) => (b, true),
+            Err(err) => {
+                return AttemptOutcome::Error {
+                    err,
+                    reusable_stream: None,
+                };
+            }
+        }
     } else if let Some(len) = content_length {
         if len > MAX_RESPONSE_BYTES {
-            return Err(HttpStatusError {
-                status: 0,
-                body: format!("Response exceeded safety limit ({MAX_RESPONSE_BYTES} bytes)"),
-            });
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: format!("Response exceeded safety limit ({MAX_RESPONSE_BYTES} bytes)"),
+                },
+                reusable_stream: None,
+            };
         }
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| HttpStatusError {
-            status: 0,
-            body: format!("Failed to read HTTP body: {e}"),
-        })?;
-        buf
+        if let Err(e) = reader.read_exact(&mut buf) {
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: format!("Failed to read HTTP body: {e}"),
+                },
+                reusable_stream: None,
+            };
+        }
+        (buf, true)
     } else {
         let mut buf = Vec::new();
-        reader
+        if let Err(e) = reader
+            .by_ref()
             .take((MAX_RESPONSE_BYTES + 1) as u64)
             .read_to_end(&mut buf)
-            .map_err(|e| HttpStatusError {
-                status: 0,
-                body: format!("Failed to read HTTP stream body: {e}"),
-            })?;
-        if buf.len() > MAX_RESPONSE_BYTES {
-            return Err(HttpStatusError {
-                status: 0,
-                body: format!("Response exceeded safety limit ({MAX_RESPONSE_BYTES} bytes)"),
-            });
+        {
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: format!("Failed to read HTTP stream body: {e}"),
+                },
+                reusable_stream: None,
+            };
         }
-        buf
+        if buf.len() > MAX_RESPONSE_BYTES {
+            return AttemptOutcome::Error {
+                err: HttpStatusError {
+                    status: 0,
+                    body: format!("Response exceeded safety limit ({MAX_RESPONSE_BYTES} bytes)"),
+                },
+                reusable_stream: None,
+            };
+        }
+        (buf, false)
+    };
+
+    let allow_keep_alive = cleanly_framed
+        && !connection_close
+        && (!is_http_10 || connection_keep_alive)
+        && reader.buffer().is_empty();
+    let reusable_stream = if allow_keep_alive {
+        Some(reader.into_inner())
+    } else {
+        None
     };
 
     if !(200..300).contains(&status) {
         let snippet = String::from_utf8_lossy(&body);
         let compact: String = snippet.chars().take(400).collect();
-        return Err(HttpStatusError {
-            status,
-            body: compact,
-        });
+        return AttemptOutcome::Error {
+            err: HttpStatusError {
+                status,
+                body: compact,
+            },
+            reusable_stream,
+        };
     }
-    Ok(body)
+    AttemptOutcome::Response {
+        body,
+        reusable_stream,
+    }
 }
 
 fn read_chunked_body<R: BufRead>(
@@ -697,5 +1052,195 @@ mod tests {
                 err.status
             );
         }
+
+        // Control pair 4: post-resolution DNS rebinding guard rejects any non-loopback address
+        // unless allow_non_loopback=true (including mixed dual-stack results).
+        let mixed_addrs: Vec<SocketAddr> = vec![
+            "127.0.0.1:9200".parse().unwrap(),
+            "10.0.0.8:9200".parse().unwrap(),
+        ];
+        assert!(
+            verify_resolved_addrs(&mixed_addrs, "localhost", 9200, false).is_err(),
+            "DNS rebinding returning any non-loopback IP must fail closed"
+        );
+        assert!(
+            verify_resolved_addrs(&mixed_addrs, "localhost", 9200, true).is_ok(),
+            "control: allow_non_loopback=true permits private resolved IPs"
+        );
+    }
+
+    #[test]
+    fn keep_alive_reuses_single_socket_recovers_on_idle_close_and_honors_connection_close() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = thread::spawn(move || {
+            // Connection #1: serve 3 sequential Keep-Alive requests on ONE TCP socket,
+            // then close the idle socket from the server side.
+            let (mut sock1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            for seq in 1..=3 {
+                let raw_req = drain_http_request(&mut sock1);
+                let req_str = String::from_utf8_lossy(&raw_req);
+                assert!(
+                    req_str
+                        .to_ascii_lowercase()
+                        .contains("connection: keep-alive"),
+                    "expected keep-alive header on request {seq}, got: {req_str}"
+                );
+                let body = format!("{{\"seq\":{seq}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock1.write_all(resp.as_bytes()).unwrap();
+                sock1.flush().unwrap();
+            }
+            drop(sock1);
+
+            // Connection #2: client recovers after idle close; simulate mid-race stale close
+            // on the NEXT request (read request bytes, then immediately drop without replying)
+            // so the status-line EOF retry path is also exercised!
+            let (mut sock2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            drop(drain_http_request(&mut sock2));
+            let body4 = r#"{"seq":4}"#;
+            let resp4 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body4}",
+                body4.len()
+            );
+            sock2.write_all(resp4.as_bytes()).unwrap();
+            sock2.flush().unwrap();
+            // Wait for request #5 to arrive on the pooled socket, then drop without status line.
+            let req5 = drain_http_request(&mut sock2);
+            assert_ne!(req5.len(), 0);
+            drop(sock2);
+
+            // Connection #3: client transparently retries request #5 on a fresh socket;
+            // respond with `Connection: close` (while holding `sock3` alive) to verify
+            // client does NOT return `sock3` to the pool.
+            let (mut sock3, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            drop(drain_http_request(&mut sock3));
+            let body5 = r#"{"seq":5}"#;
+            let resp5 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body5}",
+                body5.len()
+            );
+            sock3.write_all(resp5.as_bytes()).unwrap();
+            sock3.flush().unwrap();
+
+            // Connection #4: because response #5 sent `Connection: close`, request #6 MUST
+            // open a new TCP connection even while `sock3` is still open.
+            let (mut sock4, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            drop(drain_http_request(&mut sock4));
+            let body6 = r#"{"seq":6}"#;
+            let resp6 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body6}",
+                body6.len()
+            );
+            sock4.write_all(resp6.as_bytes()).unwrap();
+            sock4.flush().unwrap();
+            drop(sock3);
+        });
+
+        let ep = LoopbackEndpoint::parse(&format!("http://127.0.0.1:{port}"), false).unwrap();
+        let client = ReadOnlyHttpClient::new(ep);
+
+        let r1 = client.get_json("/", Duration::from_secs(2)).unwrap();
+        let r2 = client
+            .post_search_json(
+                "/idx/_search",
+                &serde_json::json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let r3 = client
+            .get_json("/_cat/indices", Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(r1.get("seq").and_then(Value::as_u64), Some(1));
+        assert_eq!(r2.get("seq").and_then(Value::as_u64), Some(2));
+        assert_eq!(r3.get("seq").and_then(Value::as_u64), Some(3));
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all 3 sequential requests must reuse a single Keep-Alive TCP connection"
+        );
+
+        // Give server a moment to close `sock1` so idle-close recovery runs cleanly.
+        thread::sleep(Duration::from_millis(20));
+        let r4 = client.get_json("/", Duration::from_secs(2)).unwrap();
+        assert_eq!(r4.get("seq").and_then(Value::as_u64), Some(4));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        // Request #5 hits server close after request write (status-line EOF) and retries once.
+        let r5 = client
+            .post_search_json(
+                "/idx/_search",
+                &serde_json::json!({}),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(r5.get("seq").and_then(Value::as_u64), Some(5));
+        assert_eq!(accepts.load(Ordering::SeqCst), 3);
+
+        // Request #6 must open a new connection because response #5 had `Connection: close`.
+        let r6 = client.get_json("/", Duration::from_secs(2)).unwrap();
+        assert_eq!(r6.get("seq").and_then(Value::as_u64), Some(6));
+        assert_eq!(accepts.load(Ordering::SeqCst), 4);
+
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn client_is_clone_send_sync_under_concurrent_scoped_threads() {
+        fn assert_clone_send_sync<T: Clone + Send + Sync>() {}
+        assert_clone_send_sync::<ReadOnlyHttpClient>();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().unwrap();
+                drop(drain_http_request(&mut sock));
+                let body = r#"{"hits":{"total":{"value":1},"hits":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            }
+        });
+
+        let ep = LoopbackEndpoint::parse(&format!("http://127.0.0.1:{port}"), false).unwrap();
+        let client = ReadOnlyHttpClient::new(ep);
+        thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..6 {
+                let c = client.clone();
+                handles.push(s.spawn(move || {
+                    c.post_search_json(
+                        "/idx/_search",
+                        &serde_json::json!({}),
+                        Duration::from_secs(2),
+                    )
+                    .unwrap()
+                }));
+            }
+            for h in handles {
+                let val = h.join().unwrap();
+                assert_eq!(
+                    val.pointer("/hits/total/value").and_then(Value::as_u64),
+                    Some(1)
+                );
+            }
+        });
+        srv.join().unwrap();
     }
 }

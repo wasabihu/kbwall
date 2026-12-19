@@ -5,14 +5,17 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 const MAX_READ_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB file cap
 const MAX_PASSAGE_OUTPUT_BYTES: usize = 128 * 1024; // 128 KiB MCP response cap
+const STREAM_READ_BUF_BYTES: usize = 8 * 1024; // 8 KiB streaming line buffer
+const BINARY_SNIFF_BYTES: u64 = 4096; // First 4 KiB NUL-byte binary check
 
 /// Immutable built-in secret & binary exclusion globs that cannot be weakened by user config.
 pub(crate) const BUILTIN_SECRET_EXCLUDES: &[&str] = &[
@@ -113,6 +116,8 @@ struct RawSource {
     default_included: bool,
     #[serde(default)]
     exclude: Vec<String>,
+    #[serde(default)]
+    sync_exclude: Vec<String>,
     plan: Option<String>,
     code_analyzer: Option<String>,
     max_file_mb: Option<u32>,
@@ -142,10 +147,16 @@ pub(crate) struct SourceConfig {
     pub(crate) group: String,
     pub(crate) default_included: bool,
     pub(crate) exclude: Vec<String>,
+    #[allow(dead_code)]
+    pub(crate) sync_exclude: Vec<String>,
     pub(crate) plan: Option<String>,
     pub(crate) code_analyzer: Option<CodeAnalyzer>,
     pub(crate) max_file_mb: Option<u32>,
     pub(crate) sync_timeout_secs: u64,
+    #[allow(dead_code)]
+    pub(crate) canonical_root: Option<PathBuf>,
+    source_idx: usize,
+    compiled_excludes: Vec<CompiledGlob>,
 }
 
 impl SourceConfig {
@@ -218,6 +229,77 @@ pub(crate) struct KbConfig {
     pub(crate) vocab_file: Option<PathBuf>,
     pub(crate) groups: Vec<GroupDef>,
     pub(crate) sources: Vec<SourceConfig>,
+    compiled_global_excludes: Vec<CompiledGlob>,
+    overlapping_peers: Vec<Vec<usize>>,
+}
+
+type FileStamp = Option<(Option<SystemTime>, u64)>;
+
+fn observe_file_stamp(path: &Path) -> FileStamp {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()))
+}
+
+/// Stat-gated (`~2–3 µs`) fail-closed hot-reloader for long-lived MCP processes.
+/// Checks `fs::metadata` `(mtime, len)` on `config_path` and optional `vocab_file`;
+/// reloads atomically on change, or preserves the previous valid firewall on error.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct ConfigWatcher {
+    cfg: KbConfig,
+    config_stamp: FileStamp,
+    vocab_stamp: FileStamp,
+    generation: u64,
+}
+
+#[allow(dead_code)]
+impl ConfigWatcher {
+    pub(crate) fn new(cfg: KbConfig) -> Self {
+        let config_stamp = observe_file_stamp(&cfg.config_path);
+        let vocab_stamp = cfg.vocab_file.as_deref().and_then(observe_file_stamp);
+        Self {
+            cfg,
+            config_stamp,
+            vocab_stamp,
+            generation: 0,
+        }
+    }
+
+    pub(crate) fn current(&self) -> &KbConfig {
+        &self.cfg
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn get_or_reload(&mut self) -> &KbConfig {
+        let cur_cfg_stamp = observe_file_stamp(&self.cfg.config_path);
+        let cur_vocab_stamp = self.cfg.vocab_file.as_deref().and_then(observe_file_stamp);
+        if cur_cfg_stamp == self.config_stamp && cur_vocab_stamp == self.vocab_stamp {
+            return &self.cfg;
+        }
+
+        // Record observed stamps before reloading so a persistently broken edit only logs once
+        // until the file is modified again, while keeping the previous valid `self.cfg` intact.
+        self.config_stamp = cur_cfg_stamp;
+        self.vocab_stamp = cur_vocab_stamp;
+
+        match KbConfig::load_from_path(&self.cfg.config_path) {
+            Ok(new_cfg) => {
+                self.vocab_stamp = new_cfg.vocab_file.as_deref().and_then(observe_file_stamp);
+                self.cfg = new_cfg;
+                self.generation = self.generation.wrapping_add(1);
+            }
+            Err(e) => {
+                eprintln!(
+                    "kbwall hot-reload rejected invalid config (keeping previous valid firewall): {e}"
+                );
+            }
+        }
+        &self.cfg
+    }
 }
 
 pub(crate) fn home_dir() -> PathBuf {
@@ -436,28 +518,48 @@ impl KbConfig {
             let prefix = validate_safe_identifier(&src.prefix, "sources.prefix")?;
             let group = validate_safe_identifier(&src.group, "sources.group")?;
             let mut src_excludes = Vec::with_capacity(src.exclude.len());
+            let mut compiled_excludes = Vec::with_capacity(src.exclude.len());
             for ep in src.exclude {
-                src_excludes.push(validate_cli_safe_arg(&ep, "sources.exclude")?);
+                let clean = validate_cli_safe_arg(&ep, "sources.exclude")?;
+                compiled_excludes.push(CompiledGlob::compile(&clean));
+                src_excludes.push(clean);
+            }
+            let mut src_sync_excludes = Vec::with_capacity(src.sync_exclude.len());
+            for ep in src.sync_exclude {
+                src_sync_excludes.push(validate_cli_safe_arg(&ep, "sources.sync_exclude")?);
             }
             let plan = match src.plan.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(p) => Some(validate_cli_safe_arg(p, "sources.plan")?),
                 None => None,
             };
             let code_analyzer = parse_code_analyzer(src.code_analyzer.as_deref())?;
+            let expanded_path = expand_tilde(&src.path);
+            let canonical_root = fs::canonicalize(&expanded_path).ok();
+            let source_idx = sources.len();
             sources.push(SourceConfig {
                 key,
                 name: src.name.trim().to_string(),
-                path: expand_tilde(&src.path),
+                path: expanded_path,
                 prefix,
                 group,
                 default_included: src.default_included,
                 exclude: src_excludes,
+                sync_exclude: src_sync_excludes,
                 plan,
                 code_analyzer,
                 max_file_mb: src.max_file_mb,
                 sync_timeout_secs: src.sync_timeout.unwrap_or(300).clamp(10, 3600),
+                canonical_root,
+                source_idx,
+                compiled_excludes,
             });
         }
+
+        let compiled_global_excludes: Vec<CompiledGlob> = global_excludes
+            .iter()
+            .map(|pat| CompiledGlob::compile(pat))
+            .collect();
+        let overlapping_peers = compute_overlapping_peers(&sources);
 
         let mut groups: Vec<GroupDef> = raw
             .groups
@@ -510,6 +612,8 @@ impl KbConfig {
             vocab_file,
             groups,
             sources,
+            compiled_global_excludes,
+            overlapping_peers,
         })
     }
 
@@ -534,6 +638,49 @@ impl KbConfig {
         best
     }
 
+    /// Return the deduplicated union of `global_excludes`, `src.exclude`, `src.sync_exclude`,
+    /// and automatic `<child_rel>/**` carving patterns for every other configured child source
+    /// whose path resides strictly inside `src.path`.
+    ///
+    /// Security invariant: `sync_exclude` and auto-carved child patterns apply ONLY to
+    /// `kbwall sync` (preventing parent indices from double-indexing nested vaults), and
+    /// NEVER shadow child hits in `is_hit_path_blocked` or `validate_read_path`.
+    #[allow(dead_code)]
+    pub(crate) fn effective_sync_excludes(&self, src: &SourceConfig) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(
+            self.global_excludes
+                .len()
+                .saturating_add(src.exclude.len())
+                .saturating_add(src.sync_exclude.len()),
+        );
+        for pat in self
+            .global_excludes
+            .iter()
+            .chain(src.exclude.iter())
+            .chain(src.sync_exclude.iter())
+        {
+            if seen.insert(pat.clone()) {
+                out.push(pat.clone());
+            }
+        }
+
+        for child in &self.sources {
+            if child.key == src.key {
+                continue;
+            }
+            if let Some(rel_child) = relative_strict_child_path(src, child) {
+                let carved = format!("{rel_child}/**");
+                if validate_cli_safe_arg(&carved, "auto_carve_sync_exclude").is_ok()
+                    && seen.insert(carved.clone())
+                {
+                    out.push(carved);
+                }
+            }
+        }
+        out
+    }
+
     /// Check whether a search-hit relative path is excluded by built-in secret rules,
     /// global exclusions, or the owning (or any nested) source's exclusion rules.
     /// Also rejects absolute paths or `..` traversal components (P0-2 firewall guard).
@@ -542,11 +689,16 @@ impl KbConfig {
         if trimmed.is_empty() {
             return false;
         }
-        let normalized = trimmed.replace('\\', "/");
-        if normalized.starts_with('/') {
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
             return true;
         }
-        let p = Path::new(&normalized);
+        let normalized_cow: std::borrow::Cow<'_, str> = if trimmed.contains('\\') {
+            std::borrow::Cow::Owned(trimmed.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+        let normalized = normalized_cow.as_ref();
+        let p = Path::new(normalized);
         if p.is_absolute()
             || p.components().any(|c| {
                 matches!(
@@ -557,40 +709,88 @@ impl KbConfig {
         {
             return true;
         }
-        let file_name = normalized.rsplit('/').next().unwrap_or(&normalized);
+        let file_name = normalized.rsplit('/').next().unwrap_or(normalized);
 
-        for pat in BUILTIN_SECRET_EXCLUDES
-            .iter()
-            .copied()
-            .chain(self.global_excludes.iter().map(String::as_str))
-        {
-            if path_matches_glob(&normalized, file_name, pat) {
+        // `self.compiled_global_excludes` already starts with deduplicated `BUILTIN_SECRET_EXCLUDES`.
+        for pat in &self.compiled_global_excludes {
+            if pat.matches(normalized, file_name) {
                 return true;
             }
         }
         if let Some(src) = owner {
-            for pat in &src.exclude {
-                if path_matches_glob(&normalized, file_name, pat) {
+            for pat in &src.compiled_excludes {
+                if pat.matches(normalized, file_name) {
                     return true;
                 }
             }
-            // Also check any overlapping parent/child configured sources against the full path.
-            let candidate_abs = src.path.join(p);
-            for other in &self.sources {
-                if other.key == src.key {
-                    continue;
-                }
-                if let Ok(other_rel) = candidate_abs.strip_prefix(&other.path) {
-                    let other_rel_str = other_rel.to_string_lossy().replace('\\', "/");
-                    for pat in &other.exclude {
-                        if path_matches_glob(&other_rel_str, file_name, pat) {
-                            return true;
+            let resolved_idx = self
+                .sources
+                .get(src.source_idx)
+                .filter(|s| s.key == src.key)
+                .map(|_| src.source_idx)
+                .or_else(|| self.sources.iter().position(|s| s.key == src.key));
+
+            if let Some(peers) = resolved_idx.and_then(|idx| self.overlapping_peers.get(idx)) {
+                if !peers.is_empty() {
+                    let candidate_abs = src.path.join(p);
+                    let candidate_canon = src.canonical_root.as_ref().map(|r| r.join(p));
+                    for &peer_idx in peers {
+                        let Some(other) = self.sources.get(peer_idx) else {
+                            continue;
+                        };
+                        let other_rel =
+                            candidate_abs.strip_prefix(&other.path).ok().or_else(|| {
+                                match (candidate_canon.as_ref(), other.canonical_root.as_ref()) {
+                                    (Some(cc), Some(oc)) => cc.strip_prefix(oc).ok(),
+                                    _ => None,
+                                }
+                            });
+                        if let Some(rel_in_other) = other_rel {
+                            let other_rel_lossy = rel_in_other.to_string_lossy();
+                            for pat in &other.compiled_excludes {
+                                if pat.matches(&other_rel_lossy, file_name) {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         false
+    }
+
+    /// Detect misconfigurations where a parent source's `exclude` rule shadows an entire
+    /// nested child source's root directory (causing silent 0-hit search results due to
+    /// deny-wins overlapping-source enforcement).
+    #[allow(dead_code)]
+    pub(crate) fn shadowed_source_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for child in &self.sources {
+            for parent in &self.sources {
+                if parent.key == child.key || child.path == parent.path {
+                    continue;
+                }
+                let Some(rel_child) = relative_strict_child_path(parent, child) else {
+                    continue;
+                };
+                let probe_rel = format!("{rel_child}/__kbwall_probe__.md");
+                for pat in &parent.compiled_excludes {
+                    if pat.matches(&probe_rel, "__kbwall_probe__.md") {
+                        warnings.push(format!(
+                            "source '{}' ({}) is shadowed by parent source '{}' exclude '{}' — hits in '{}' will be dropped by deny-wins firewall; move partitioning rules from `exclude` to `sync_exclude` (or omit them, as `kbwall sync` auto-carves nested child sources)",
+                            child.key,
+                            child.path.display(),
+                            parent.key,
+                            pat.raw(),
+                            child.key,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        warnings
     }
 
     /// Resolve a requested file path for read-only passage inspection (`kb_read`).
@@ -614,10 +814,16 @@ impl KbConfig {
 
         let mut matching_sources: Vec<(&SourceConfig, PathBuf, usize)> = Vec::new();
         for src in &self.sources {
-            let Ok(root_canon) = fs::canonicalize(&src.path) else {
+            let dynamic_canon;
+            let root_canon: &Path = if let Some(ref cached) = src.canonical_root {
+                cached.as_path()
+            } else if let Ok(resolved) = fs::canonicalize(&src.path) {
+                dynamic_canon = resolved;
+                dynamic_canon.as_path()
+            } else {
                 continue;
             };
-            if let Ok(rel) = canonical.strip_prefix(&root_canon) {
+            if let Ok(rel) = canonical.strip_prefix(root_canon) {
                 matching_sources.push((src, rel.to_path_buf(), root_canon.as_os_str().len()));
             }
         }
@@ -633,18 +839,24 @@ impl KbConfig {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        // Check global/built-in AND every matching source's exclusions (union = deny-wins).
+        // Check deduplicated global/built-in AND every matching source's exclusions (union = deny-wins).
+        // `sync_exclude` and auto-carved child roots are intentionally excluded here so nested child
+        // sources remain readable while security exclusions stay fail-closed.
         for (src, rel_path, _) in &matching_sources {
             let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            for pat in BUILTIN_SECRET_EXCLUDES
-                .iter()
-                .copied()
-                .chain(self.global_excludes.iter().map(String::as_str))
-                .chain(src.exclude.iter().map(String::as_str))
-            {
-                if path_matches_glob(&rel_str, &file_name, pat) {
+            for pat in &self.compiled_global_excludes {
+                if pat.matches(&rel_str, &file_name) {
                     return Err(format!(
-                        "Access denied: '{rel_str}' matches security exclusion pattern '{pat}'"
+                        "Access denied: '{rel_str}' matches security exclusion pattern '{}'",
+                        pat.raw()
+                    ));
+                }
+            }
+            for pat in &src.compiled_excludes {
+                if pat.matches(&rel_str, &file_name) {
+                    return Err(format!(
+                        "Access denied: '{rel_str}' matches security exclusion pattern '{}'",
+                        pat.raw()
                     ));
                 }
             }
@@ -719,24 +931,16 @@ impl KbConfig {
             return Err("Refused to read file larger than 20 MiB".to_string());
         }
 
-        let mut raw_bytes = Vec::new();
-        file.take(MAX_READ_FILE_BYTES + 1)
-            .read_to_end(&mut raw_bytes)
-            .map_err(|e| format!("Failed to read '{}': {e}", canonical.display()))?;
-        if raw_bytes.len() as u64 > MAX_READ_FILE_BYTES {
-            return Err("Refused to read file larger than 20 MiB".to_string());
-        }
-        if raw_bytes.iter().take(4096).any(|&b| b == 0) {
-            return Err(format!(
-                "Refused to read binary file '{}' via text passage reader",
-                canonical.display()
-            ));
-        }
+        let req_start = start_line.max(1);
+        let req_max_end = req_start.saturating_add(self.max_read_lines.saturating_sub(1));
+        let req_end = end_line
+            .unwrap_or(req_start.saturating_add(39))
+            .max(req_start)
+            .min(req_max_end);
 
-        let text = String::from_utf8_lossy(&raw_bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        let total_lines = lines.len();
-        if total_lines == 0 {
+        let mut reader = BufReader::with_capacity(STREAM_READ_BUF_BYTES, file);
+        let streamed = stream_scan_passage(&mut reader, &canonical, req_start, req_end)?;
+        if streamed.total_lines == 0 {
             return Ok(format!(
                 "File: {} [{}] (empty file)\n",
                 canonical.display(),
@@ -744,13 +948,26 @@ impl KbConfig {
             ));
         }
 
-        let start = start_line.max(1).min(total_lines);
+        let total_lines = streamed.total_lines;
+        let start = req_start.min(total_lines);
         let max_end = start.saturating_add(self.max_read_lines.saturating_sub(1));
         let end = end_line
             .unwrap_or(start.saturating_add(39))
             .max(start)
             .min(max_end)
             .min(total_lines);
+
+        let selected = if req_start <= total_lines {
+            streamed.selected
+        } else {
+            // Requested `start_line` exceeded `total_lines`; seek back once to read just the
+            // clamped final line (`start == end == total_lines`).
+            vec![read_single_line_at(
+                &mut reader,
+                &canonical,
+                streamed.final_line_offset,
+            )?]
+        };
 
         let mut out = format!(
             "File: {} [{}] (lines {}-{} of {})\n```\n",
@@ -761,12 +978,13 @@ impl KbConfig {
             total_lines
         );
         let mut truncated_bytes = false;
-        for (offset, line) in lines
-            .get((start - 1)..end)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
+        let count = end.saturating_sub(start).saturating_add(1);
+        for (offset, entry) in selected.into_iter().take(count).enumerate() {
+            let Some(line_bytes) = entry else {
+                truncated_bytes = true;
+                break;
+            };
+            let line = String::from_utf8_lossy(&line_bytes);
             let formatted = format!("{:>5} | {line}\n", start + offset);
             if out.len().saturating_add(formatted.len()) > MAX_PASSAGE_OUTPUT_BYTES {
                 truncated_bytes = true;
@@ -782,6 +1000,254 @@ impl KbConfig {
         out.push_str("```\n");
         Ok(out)
     }
+}
+
+struct StreamedPassage {
+    total_lines: usize,
+    final_line_offset: u64,
+    /// `Some(bytes)` for lines fitting within output cap; `None` if the line/batch overflowed
+    /// `MAX_PASSAGE_OUTPUT_BYTES` (guaranteeing O(128 KiB) bounded heap usage even on 19 MiB lines).
+    selected: Vec<Option<Vec<u8>>>,
+}
+
+fn stream_scan_passage<R: BufRead>(
+    reader: &mut R,
+    canonical: &Path,
+    req_start: usize,
+    req_end: usize,
+) -> Result<StreamedPassage, String> {
+    let mut total_bytes: u64 = 0;
+    let mut cur_line_no: usize = 1;
+    let mut cur_line_start_offset: u64 = 0;
+    let mut last_completed_line_start_offset: u64 = 0;
+
+    let mut selected: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut retained_bytes: usize = 0;
+    let mut budget_exhausted = false;
+    let mut cur_line_buf: Vec<u8> = Vec::new();
+    let mut cur_line_overflowed = false;
+
+    loop {
+        let chunk_len = {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| format!("Failed to read '{}': {e}", canonical.display()))?;
+            if buf.is_empty() {
+                break;
+            }
+
+            let prev_total = total_bytes;
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            if total_bytes > MAX_READ_FILE_BYTES {
+                return Err("Refused to read file larger than 20 MiB".to_string());
+            }
+            if prev_total < BINARY_SNIFF_BYTES {
+                let sniff_len = ((BINARY_SNIFF_BYTES - prev_total) as usize).min(buf.len());
+                if buf.get(..sniff_len).is_some_and(|s| s.contains(&0)) {
+                    return Err(format!(
+                        "Refused to read binary file '{}' via text passage reader",
+                        canonical.display()
+                    ));
+                }
+            }
+
+            let mut seg_start = 0usize;
+            while let Some(rel_nl) = buf
+                .get(seg_start..)
+                .and_then(|s| s.iter().position(|&b| b == b'\n'))
+            {
+                let nl_idx = seg_start + rel_nl;
+                if (req_start..=req_end).contains(&cur_line_no) {
+                    if budget_exhausted || cur_line_overflowed {
+                        selected.push(None);
+                    } else if let Some(part) = buf.get(seg_start..nl_idx) {
+                        if cur_line_buf.len().saturating_add(part.len())
+                            <= MAX_PASSAGE_OUTPUT_BYTES + 2
+                        {
+                            cur_line_buf.extend_from_slice(part);
+                            if cur_line_buf.last() == Some(&b'\r') {
+                                cur_line_buf.pop();
+                            }
+                            retained_bytes = retained_bytes.saturating_add(cur_line_buf.len());
+                            if retained_bytes > MAX_PASSAGE_OUTPUT_BYTES {
+                                budget_exhausted = true;
+                            }
+                            selected.push(Some(std::mem::take(&mut cur_line_buf)));
+                        } else {
+                            cur_line_buf.clear();
+                            budget_exhausted = true;
+                            selected.push(None);
+                        }
+                    }
+                    cur_line_overflowed = false;
+                }
+
+                last_completed_line_start_offset = cur_line_start_offset;
+                cur_line_no = cur_line_no.saturating_add(1);
+                cur_line_start_offset = prev_total + (nl_idx as u64) + 1;
+                seg_start = nl_idx + 1;
+            }
+
+            if seg_start < buf.len() && (req_start..=req_end).contains(&cur_line_no) {
+                if budget_exhausted {
+                    cur_line_overflowed = true;
+                } else if !cur_line_overflowed {
+                    if let Some(rem) = buf.get(seg_start..) {
+                        if cur_line_buf.len().saturating_add(rem.len())
+                            <= MAX_PASSAGE_OUTPUT_BYTES + 2
+                        {
+                            cur_line_buf.extend_from_slice(rem);
+                        } else {
+                            cur_line_buf.clear();
+                            cur_line_overflowed = true;
+                            budget_exhausted = true;
+                        }
+                    }
+                }
+            }
+
+            buf.len()
+        };
+        reader.consume(chunk_len);
+    }
+
+    if total_bytes == 0 {
+        return Ok(StreamedPassage {
+            total_lines: 0,
+            final_line_offset: 0,
+            selected,
+        });
+    }
+
+    let (total_lines, final_line_offset) = if cur_line_start_offset < total_bytes {
+        // File did not end with `\n`: finalize the trailing unterminated line (preserving any
+        // trailing `\r` when not followed by `\n`, matching `str::lines()`).
+        if (req_start..=req_end).contains(&cur_line_no) {
+            if budget_exhausted || cur_line_overflowed {
+                selected.push(None);
+            } else {
+                selected.push(Some(cur_line_buf));
+            }
+        }
+        (cur_line_no, cur_line_start_offset)
+    } else {
+        (
+            cur_line_no.saturating_sub(1),
+            last_completed_line_start_offset,
+        )
+    };
+
+    Ok(StreamedPassage {
+        total_lines,
+        final_line_offset,
+        selected,
+    })
+}
+
+fn read_single_line_at<R: BufRead + Seek>(
+    reader: &mut R,
+    canonical: &Path,
+    offset: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Failed to seek '{}': {e}", canonical.display()))?;
+    let mut line_buf = Vec::new();
+    loop {
+        let (consume_len, hit_nl) = {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| format!("Failed to read '{}': {e}", canonical.display()))?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(nl_idx) = buf.iter().position(|&b| b == b'\n') {
+                if let Some(part) = buf.get(..nl_idx) {
+                    if line_buf.len().saturating_add(part.len()) > MAX_PASSAGE_OUTPUT_BYTES + 2 {
+                        return Ok(None);
+                    }
+                    line_buf.extend_from_slice(part);
+                }
+                (nl_idx + 1, true)
+            } else {
+                if line_buf.len().saturating_add(buf.len()) > MAX_PASSAGE_OUTPUT_BYTES + 2 {
+                    return Ok(None);
+                }
+                line_buf.extend_from_slice(buf);
+                (buf.len(), false)
+            }
+        };
+        reader.consume(consume_len);
+        if hit_nl {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            break;
+        }
+    }
+    Ok(Some(line_buf))
+}
+
+fn relative_strict_child_path(parent: &SourceConfig, child: &SourceConfig) -> Option<String> {
+    let rel = child
+        .path
+        .strip_prefix(&parent.path)
+        .ok()
+        .filter(|r| !r.as_os_str().is_empty())
+        .or_else(|| match (&parent.canonical_root, &child.canonical_root) {
+            (Some(pc), Some(cc)) => cc
+                .strip_prefix(pc)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty()),
+            _ => None,
+        })?;
+    if rel.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    let normalized = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn paths_overlap(a: &SourceConfig, b: &SourceConfig) -> bool {
+    if a.path.starts_with(&b.path) || b.path.starts_with(&a.path) {
+        return true;
+    }
+    match (&a.canonical_root, &b.canonical_root) {
+        (Some(ca), Some(cb)) => ca.starts_with(cb) || cb.starts_with(ca),
+        _ => false,
+    }
+}
+
+fn compute_overlapping_peers(sources: &[SourceConfig]) -> Vec<Vec<usize>> {
+    let mut peers = vec![Vec::new(); sources.len()];
+    for (i, src) in sources.iter().enumerate() {
+        let mut list = Vec::new();
+        for (j, other) in sources.iter().enumerate() {
+            if i == j || other.compiled_excludes.is_empty() {
+                continue;
+            }
+            if paths_overlap(src, other) {
+                list.push(j);
+            }
+        }
+        if let Some(slot) = peers.get_mut(i) {
+            *slot = list;
+        }
+    }
+    peers
 }
 
 fn extract_cjk_name_spans(name: &str) -> Vec<String> {
@@ -805,114 +1271,239 @@ fn extract_cjk_name_spans(name: &str) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CompiledSeg {
+    DoubleStar,
+    Pattern(String),
+}
+
+#[derive(Debug, Clone)]
+enum GlobMatcher {
+    Empty,
+    SingleSegment(String),
+    MultiSegment {
+        segments: Vec<CompiledSeg>,
+        double_star_mask: u128,
+    },
+}
+
+/// Pre-compiled, zero-allocation segment-aware Unicode case-insensitive glob matcher.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledGlob {
+    raw: String,
+    matcher: GlobMatcher,
+}
+
+impl CompiledGlob {
+    pub(crate) fn compile(pattern: &str) -> Self {
+        let mut pat = pattern.trim().replace('\\', "/").to_lowercase();
+        while let Some(stripped) = pat.strip_prefix("./") {
+            pat = stripped.to_string();
+        }
+        pat = pat.trim_start_matches('/').to_string();
+        if pat.is_empty() {
+            return Self {
+                raw: pattern.to_string(),
+                matcher: GlobMatcher::Empty,
+            };
+        }
+        if pat.ends_with('/') {
+            pat.push_str("**");
+        }
+
+        if !pat.contains('/') {
+            return Self {
+                raw: pattern.to_string(),
+                matcher: GlobMatcher::SingleSegment(pat),
+            };
+        }
+
+        let mut parts: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        // Directory globs ending in `/**` (like `dir/**` or `*private*/**`) also match nested
+        // occurrences anywhere in the tree (`**/dir/**`). Prepending `**` once at compile time
+        // unifies both passes into a single `u128` bitmask transition.
+        if parts.last() == Some(&"**") && parts.first() != Some(&"**") {
+            parts.insert(0, "**");
+        }
+
+        let mut segments: Vec<CompiledSeg> = Vec::with_capacity(parts.len());
+        for part in parts {
+            if part == "**" {
+                if segments.last() != Some(&CompiledSeg::DoubleStar) {
+                    segments.push(CompiledSeg::DoubleStar);
+                }
+            } else {
+                segments.push(CompiledSeg::Pattern(part.to_string()));
+            }
+        }
+
+        let mut double_star_mask: u128 = 0;
+        if segments.len() < 128 {
+            for (idx, seg) in segments.iter().enumerate() {
+                if *seg == CompiledSeg::DoubleStar {
+                    double_star_mask |= 1u128 << (idx + 1);
+                }
+            }
+        }
+
+        Self {
+            raw: pattern.to_string(),
+            matcher: GlobMatcher::MultiSegment {
+                segments,
+                double_star_mask,
+            },
+        }
+    }
+
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    /// Match against `(rel_path, file_name)` with zero heap allocations on the hot path.
+    pub(crate) fn matches(&self, rel_path: &str, file_name: &str) -> bool {
+        match &self.matcher {
+            GlobMatcher::Empty => false,
+            GlobMatcher::SingleSegment(pat_lower) => {
+                match_single_segment_glob(pat_lower, rel_path, file_name)
+            }
+            GlobMatcher::MultiSegment {
+                segments,
+                double_star_mask,
+            } => match_multi_segment_glob(segments, *double_star_mask, rel_path),
+        }
+    }
+}
+
 /// Segment-aware Unicode case-insensitive glob matcher supporting `*`, `?`,
 /// trailing `/` directories, leading `./`/`/`, and arbitrary `**` (0..N segments).
 pub(crate) fn path_matches_glob(rel_path: &str, file_name: &str, pattern: &str) -> bool {
-    let mut pat = pattern.trim().replace('\\', "/").to_lowercase();
-    while let Some(stripped) = pat.strip_prefix("./") {
-        pat = stripped.to_string();
+    // Fast zero-allocation path for already-lowercased single-segment patterns (such as
+    // `BUILTIN_SECRET_EXCLUDES`).
+    let trimmed = pattern.trim();
+    if !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| !b.is_ascii_uppercase() && b != b'/' && b != b'\\')
+        && trimmed.is_ascii()
+    {
+        return match_single_segment_glob(trimmed, rel_path, file_name);
     }
-    pat = pat.trim_start_matches('/').to_string();
-    if pat.is_empty() {
-        return false;
-    }
-    if pat.ends_with('/') {
-        pat.push_str("**");
-    }
+    CompiledGlob::compile(pattern).matches(rel_path, file_name)
+}
 
-    let rel_norm = rel_path
-        .trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .trim_start_matches('/')
-        .to_lowercase();
-    let name_norm = file_name.trim().to_lowercase();
-
-    if !pat.contains('/') {
-        if simple_glob_match(&pat, &name_norm) {
-            return true;
-        }
-        return rel_norm.split('/').any(|seg| simple_glob_match(&pat, seg));
+fn strip_rel_path_prefixes(rel_path: &str) -> &str {
+    let mut s = rel_path.trim();
+    while let Some(rest) = s.strip_prefix("./").or_else(|| s.strip_prefix(".\\")) {
+        s = rest;
     }
+    s.trim_start_matches(['/', '\\'])
+}
 
-    let pattern_parts: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-    let target_parts: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
-    if match_segments(&pattern_parts, &target_parts) {
+fn match_single_segment_glob(pat_lower: &str, rel_path: &str, file_name: &str) -> bool {
+    if simple_glob_match_ci(pat_lower, file_name.trim()) {
         return true;
     }
-    // For directory-glob patterns like `dir/**` or `*private*/**`, also match nested occurrences.
-    if pattern_parts.last() == Some(&"**") && pattern_parts.first() != Some(&"**") {
-        let mut with_prefix = Vec::with_capacity(pattern_parts.len() + 1);
-        with_prefix.push("**");
-        with_prefix.extend_from_slice(&pattern_parts);
-        return match_segments(&with_prefix, &target_parts);
-    }
-    false
+    let rel = strip_rel_path_prefixes(rel_path);
+    rel.split(['/', '\\'])
+        .any(|seg| simple_glob_match_ci(pat_lower, seg))
 }
 
-fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    let (m, n) = (pat.len(), path.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    if let Some(row0) = dp.get_mut(0) {
-        if let Some(cell) = row0.get_mut(0) {
-            *cell = true;
+fn propagate_double_stars(mut state: u128, segments: &[CompiledSeg]) -> u128 {
+    for (idx, seg) in segments.iter().enumerate() {
+        if *seg == CompiledSeg::DoubleStar && (state & (1u128 << idx)) != 0 {
+            state |= 1u128 << (idx + 1);
         }
     }
-    for i in 1..=m {
-        if pat.get(i - 1) == Some(&"**") {
-            let prev = dp
-                .get(i - 1)
-                .and_then(|r| r.first().copied())
-                .unwrap_or(false);
-            if let Some(row) = dp.get_mut(i) {
-                if let Some(cell) = row.get_mut(0) {
-                    *cell = prev;
+    state
+}
+
+fn match_multi_segment_glob(
+    segments: &[CompiledSeg],
+    double_star_mask: u128,
+    rel_path: &str,
+) -> bool {
+    let m = segments.len();
+    let rel = strip_rel_path_prefixes(rel_path);
+    if m >= 128 {
+        return match_multi_segment_fallback(segments, rel);
+    }
+
+    let mut state: u128 = propagate_double_stars(1u128, segments);
+    for t_seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        let mut next: u128 = state & double_star_mask;
+        for (idx, seg) in segments.iter().enumerate() {
+            if let CompiledSeg::Pattern(p_seg) = seg {
+                if (state & (1u128 << idx)) != 0 && simple_glob_match_ci(p_seg, t_seg) {
+                    next |= 1u128 << (idx + 1);
                 }
             }
         }
+        if double_star_mask != 0 {
+            next = propagate_double_stars(next, segments);
+        }
+        state = next;
+        if state == 0 {
+            return false;
+        }
+    }
+    (state & (1u128 << m)) != 0
+}
+
+fn match_multi_segment_fallback(segments: &[CompiledSeg], rel: &str) -> bool {
+    let m = segments.len();
+    let mut prev = vec![false; m + 1];
+    let mut curr = vec![false; m + 1];
+    if let Some(c0) = prev.first_mut() {
+        *c0 = true;
     }
     for i in 1..=m {
-        let p_seg = pat.get(i - 1).copied().unwrap_or("");
-        for j in 1..=n {
-            let matched = if p_seg == "**" {
-                let zero = dp
-                    .get(i - 1)
-                    .and_then(|r| r.get(j).copied())
-                    .unwrap_or(false);
-                let more = dp
-                    .get(i)
-                    .and_then(|r| r.get(j - 1).copied())
-                    .unwrap_or(false);
-                zero || more
-            } else {
-                let t_seg = path.get(j - 1).copied().unwrap_or("");
-                let prev = dp
-                    .get(i - 1)
-                    .and_then(|r| r.get(j - 1).copied())
-                    .unwrap_or(false);
-                prev && simple_glob_match(p_seg, t_seg)
+        if segments.get(i - 1) == Some(&CompiledSeg::DoubleStar) {
+            let p = prev.get(i - 1).copied().unwrap_or(false);
+            if let Some(cell) = prev.get_mut(i) {
+                *cell = p;
+            }
+        }
+    }
+    for t_seg in rel.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        curr.fill(false);
+        for i in 1..=m {
+            let matched = match segments.get(i - 1) {
+                Some(CompiledSeg::DoubleStar) => {
+                    curr.get(i - 1).copied().unwrap_or(false)
+                        || prev.get(i).copied().unwrap_or(false)
+                }
+                Some(CompiledSeg::Pattern(p_seg)) => {
+                    prev.get(i - 1).copied().unwrap_or(false) && simple_glob_match_ci(p_seg, t_seg)
+                }
+                None => false,
             };
-            if let Some(row) = dp.get_mut(i) {
-                if let Some(cell) = row.get_mut(j) {
-                    *cell = matched;
-                }
+            if let Some(cell) = curr.get_mut(i) {
+                *cell = matched;
             }
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
-    dp.get(m).and_then(|r| r.get(n).copied()).unwrap_or(false)
+    prev.get(m).copied().unwrap_or(false)
 }
 
-fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+fn simple_glob_match_ci(pat_lower: &str, text: &str) -> bool {
+    if pat_lower.is_ascii() && text.is_ascii() {
+        return simple_glob_match_ascii_ci(pat_lower.as_bytes(), text.as_bytes());
+    }
+    simple_glob_match_unicode_ci(pat_lower, text)
+}
+
+fn simple_glob_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
 
     while ti < t.len() {
-        if pi < p.len() && (p.get(pi) == Some(&'?') || p.get(pi) == t.get(ti)) {
+        let tb = t.get(ti).copied().unwrap_or(0).to_ascii_lowercase();
+        let pb = p.get(pi).copied();
+        if pb == Some(b'?') || pb == Some(tb) {
             pi += 1;
             ti += 1;
-        } else if pi < p.len() && p.get(pi) == Some(&'*') {
+        } else if pb == Some(b'*') {
             star_p = Some(pi);
             star_t = ti;
             pi += 1;
@@ -924,10 +1515,65 @@ fn simple_glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-    while pi < p.len() && p.get(pi) == Some(&'*') {
+    while p.get(pi) == Some(&b'*') {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn next_lower_char(text: &str, (byte_idx, sub_idx): (usize, u8)) -> Option<(char, (usize, u8))> {
+    let tail = text.get(byte_idx..)?;
+    let raw_ch = tail.chars().next()?;
+    let mut lower = raw_ch.to_lowercase();
+    let ch = lower.nth(usize::from(sub_idx))?;
+    let next_cursor = if lower.next().is_some() {
+        (byte_idx, sub_idx.saturating_add(1))
+    } else {
+        (byte_idx + raw_ch.len_utf8(), 0)
+    };
+    Some((ch, next_cursor))
+}
+
+fn simple_glob_match_unicode_ci(pat_lower: &str, text: &str) -> bool {
+    let mut pi = 0usize;
+    let mut tc = (0usize, 0u8);
+    let mut star: Option<(usize, (usize, u8))> = None;
+
+    while let Some((tch, next_tc)) = next_lower_char(text, tc) {
+        let pch = pat_lower.get(pi..).and_then(|s| s.chars().next());
+        if let Some(p) = pch {
+            if p == '?' || p == tch {
+                pi += p.len_utf8();
+                tc = next_tc;
+                continue;
+            }
+            if p == '*' {
+                let after_star = pi + p.len_utf8();
+                star = Some((after_star, tc));
+                pi = after_star;
+                continue;
+            }
+        }
+        if let Some((after_star, star_tc)) = star {
+            let Some((_, next_star_tc)) = next_lower_char(text, star_tc) else {
+                return false;
+            };
+            star = Some((after_star, next_star_tc));
+            pi = after_star;
+            tc = next_star_tc;
+        } else {
+            return false;
+        }
+    }
+
+    while let Some(p) = pat_lower.get(pi..).and_then(|s| s.chars().next()) {
+        if p == '*' {
+            pi += p.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pi == pat_lower.len()
 }
 
 pub(crate) fn starter_config_template() -> &'static str {
@@ -1096,6 +1742,11 @@ exclude = ["payroll/**"]
             "private/notes/a.md",
             "a.md",
             "./private/**"
+        ));
+        assert!(path_matches_glob(
+            "法库/机密_SECRET_档案/a.md",
+            "a.md",
+            "法库/*secret*/*"
         ));
         assert!(!path_matches_glob("docs/guide.md", "guide.md", "*.key"));
     }
@@ -1276,5 +1927,313 @@ code_analyzer = "{bad}"
                 "expected code_analyzer rejection for '{bad}', got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn detects_parent_exclude_shadowing_child_source() {
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "parent_proj"
+name = "Parent"
+path = "/tmp/legal"
+prefix = "p25"
+exclude = ["corpora/**", "cases/**"]
+
+[[sources]]
+key = "child_law"
+name = "Child Law"
+path = "/tmp/legal/corpora/cn-law"
+prefix = "lawnat"
+exclude = ["MANIFEST.tsv"]
+"#,
+            Path::new("shadow.toml"),
+        )
+        .unwrap();
+        let warnings = cfg.shadowed_source_warnings();
+        assert_eq!(warnings.len(), 1);
+        let first = warnings.first().unwrap();
+        assert!(first.contains("child_law"));
+        assert!(first.contains("parent_proj"));
+        assert!(first.contains("corpora/**"));
+        assert!(first.contains("sync_exclude"));
+    }
+
+    #[test]
+    fn negative_control_sync_exclude_and_auto_carving_preserve_child_hits_and_secret_firewall() {
+        let tmp = env::temp_dir().join(format!("kbwall_sync_excl_ctrl_{}", std::process::id()));
+        let parent_dir = tmp.join("legal_proj");
+        let child_dir = parent_dir.join("corpora").join("cn-law");
+        let sync_only_dir = parent_dir.join("raw_dumps");
+        let parent_restricted = parent_dir.join("restricted");
+        let child_internal = child_dir.join("internal");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&child_internal).unwrap();
+        fs::create_dir_all(&sync_only_dir).unwrap();
+        fs::create_dir_all(&parent_restricted).unwrap();
+
+        let law_doc = child_dir.join("civil_code.md");
+        fs::write(&law_doc, "# 第585条 违约金\n").unwrap();
+        let sync_only_doc = sync_only_dir.join("staging.md");
+        fs::write(&sync_only_doc, "staging notes\n").unwrap();
+        let child_env = child_dir.join(".env");
+        fs::write(&child_env, "SECRET=1\n").unwrap();
+        let sync_only_key = sync_only_dir.join("private.key");
+        fs::write(&sync_only_key, "KEY=1\n").unwrap();
+        let restricted_doc = parent_restricted.join("board.md");
+        fs::write(&restricted_doc, "restricted\n").unwrap();
+        let child_internal_doc = child_internal.join("draft.md");
+        fs::write(&child_internal_doc, "internal draft\n").unwrap();
+
+        let toml_cfg = format!(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+exclude = ["global_secret_dir/**"]
+
+[[sources]]
+key = "parent_proj"
+name = "Legal Project"
+path = "{}"
+prefix = "p25"
+group = "code"
+exclude = ["restricted/**"]
+sync_exclude = ["raw_dumps/**"]
+
+[[sources]]
+key = "child_law"
+name = "National Law"
+path = "{}"
+prefix = "lawnat"
+group = "law"
+default_included = false
+exclude = ["internal/**"]
+"#,
+            parent_dir.display().to_string().replace('\\', "\\\\"),
+            child_dir.display().to_string().replace('\\', "\\\\"),
+        );
+        let cfg = KbConfig::parse_toml(&toml_cfg, Path::new("carve.toml")).unwrap();
+        let parent_src = cfg.sources.iter().find(|s| s.key == "parent_proj").unwrap();
+        let child_src = cfg.sources.iter().find(|s| s.key == "child_law").unwrap();
+
+        // 1. `effective_sync_excludes` includes explicit `sync_exclude` AND auto-carved `<child_rel>/**`.
+        let parent_sync_ex = cfg.effective_sync_excludes(parent_src);
+        assert!(parent_sync_ex.iter().any(|p| p == "raw_dumps/**"));
+        assert!(parent_sync_ex.iter().any(|p| p == "corpora/cn-law/**"));
+        assert!(parent_sync_ex.iter().any(|p| p == "restricted/**"));
+        let child_sync_ex = cfg.effective_sync_excludes(child_src);
+        assert!(!child_sync_ex.iter().any(|p| p == "corpora/cn-law/**"));
+
+        // 2. Neither `sync_exclude` nor auto-carved child roots trigger `shadowed_source_warnings`
+        //    or block legitimate hits / `kb_read` in child or `sync_exclude` directories.
+        assert_eq!(cfg.shadowed_source_warnings().len(), 0);
+        assert_eq!(
+            cfg.compiled_global_excludes.len(),
+            cfg.global_excludes.len(),
+            "compiled global excludes must deduplicate BUILTIN_SECRET_EXCLUDES"
+        );
+        assert!(!cfg.is_hit_path_blocked(Some(child_src), "civil_code.md"));
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "corpora/cn-law/civil_code.md"));
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "raw_dumps/staging.md"));
+        assert!(cfg.validate_read_path(&law_doc).is_ok());
+        assert!(cfg.validate_read_path(&sync_only_doc).is_ok());
+
+        // 3. Negative control: built-in secrets, global excludes, parent `exclude`, and child `exclude`
+        //    MUST still fail closed (deny-wins) across all overlapping sources!
+        assert!(cfg.is_hit_path_blocked(Some(child_src), ".env"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "corpora/cn-law/.env"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "raw_dumps/private.key"));
+        assert!(cfg.is_hit_path_blocked(Some(child_src), "global_secret_dir/a.md"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "restricted/board.md"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "corpora/cn-law/internal/draft.md"));
+        assert!(cfg.validate_read_path(&child_env).is_err());
+        assert!(cfg.validate_read_path(&sync_only_key).is_err());
+        assert!(cfg.validate_read_path(&restricted_doc).is_err());
+        assert!(cfg.validate_read_path(&child_internal_doc).is_err());
+
+        // 4. Flag injection in `sync_exclude` must be rejected at parse time.
+        let bad_sync_ex = toml_cfg.replace("raw_dumps/**", "--evil-flag");
+        let err = KbConfig::parse_toml(&bad_sync_ex, Path::new("bad_sync.toml")).unwrap_err();
+        assert!(err.contains("sources.sync_exclude"));
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn streaming_read_passage_matches_exact_format_and_enforces_binary_and_size_caps() {
+        use std::io::Write as _;
+
+        let tmp = env::temp_dir().join(format!("kbwall_stream_read_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let toml_cfg = format!(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+max_read_lines = 80
+
+[[sources]]
+key = "docs"
+name = "Docs"
+path = "{}"
+prefix = "kb-docs"
+"#,
+            tmp.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = KbConfig::parse_toml(&toml_cfg, Path::new("stream.toml")).unwrap();
+
+        // 1. Empty file formatting.
+        let empty_f = tmp.join("empty.txt");
+        fs::write(&empty_f, b"").unwrap();
+        let empty_out = cfg.read_passage(&empty_f, 1, Some(5)).unwrap();
+        assert!(empty_out.ends_with("[Docs] (empty file)\n"));
+
+        // 2. CRLF + unterminated final line + out-of-bounds `start_line` clamping.
+        let crlf_f = tmp.join("crlf.md");
+        fs::write(&crlf_f, b"Alpha\r\nBeta\r\nGamma").unwrap();
+        let p_all = cfg.read_passage(&crlf_f, 1, Some(10)).unwrap();
+        assert!(p_all.contains("(lines 1-3 of 3)\n```\n"));
+        assert!(p_all.contains("    1 | Alpha\n    2 | Beta\n    3 | Gamma\n```\n"));
+        let p_clamped = cfg.read_passage(&crlf_f, 999, None).unwrap();
+        assert!(p_clamped.contains("(lines 3-3 of 3)\n```\n    3 | Gamma\n```\n"));
+
+        // 3. Large multi-megabyte file (> 2 MiB, 40,000 lines) + single line > 128 KiB truncation.
+        let big_f = tmp.join("large.log");
+        {
+            let mut f = fs::File::create(&big_f).unwrap();
+            for idx in 1..=40_000usize {
+                writeln!(
+                    f,
+                    "row-{idx:05}: payload_segment_for_streaming_reader_verification"
+                )
+                .unwrap();
+            }
+        }
+        let big_head = cfg.read_passage(&big_f, 1, Some(3)).unwrap();
+        assert!(big_head.contains("(lines 1-3 of 40000)\n```\n"));
+        assert!(big_head.contains("    1 | row-00001:"));
+        assert!(big_head.contains("    3 | row-00003:"));
+        assert!(!big_head.contains("row-00004:"));
+
+        let huge_line_f = tmp.join("minified.json");
+        let single_200k = vec![b'x'; 200 * 1024];
+        fs::write(&huge_line_f, &single_200k).unwrap();
+        let trunc_out = cfg.read_passage(&huge_line_f, 1, Some(5)).unwrap();
+        assert!(trunc_out.contains("(lines 1-1 of 1)\n```\n"));
+        assert!(trunc_out.contains("... [truncated at 128 KiB output safety cap]\n```\n"));
+
+        // 4. Negative controls: binary file with NUL in first 4 KiB and > 20 MiB file rejected.
+        let binary_file = tmp.join("blob.txt");
+        let mut binary_bytes = b"header\n".to_vec();
+        binary_bytes.push(0);
+        binary_bytes.extend_from_slice(b"tail\n");
+        fs::write(&binary_file, &binary_bytes).unwrap();
+        let binary_err = cfg.read_passage(&binary_file, 1, Some(5)).unwrap_err();
+        assert!(binary_err.contains("binary file"));
+
+        let over_cap_f = tmp.join("oversize.txt");
+        {
+            let f = fs::File::create(&over_cap_f).unwrap();
+            f.set_len(MAX_READ_FILE_BYTES + 1).unwrap();
+        }
+        let cap_err = cfg.read_passage(&over_cap_f, 1, Some(5)).unwrap_err();
+        assert!(cap_err.contains("larger than 20 MiB"));
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn config_watcher_hot_reloads_valid_changes_and_fails_closed_on_invalid_or_unsafe_toml() {
+        let tmp = env::temp_dir().join(format!("kbwall_watcher_test_{}", std::process::id()));
+        let docs_dir = tmp.join("docs");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&docs_dir).unwrap();
+
+        let cfg_file = tmp.join("kb.toml");
+        let vocab_file = tmp.join("vocab.json");
+        fs::write(&vocab_file, r#"["商誉减值"]"#).unwrap();
+
+        let valid_v1 = format!(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[security]
+exclude = ["private_v1/**"]
+
+[query]
+vocab_file = "{}"
+
+[[sources]]
+key = "docs"
+name = "Docs V1"
+path = "{}"
+prefix = "kb-docs"
+"#,
+            vocab_file.display().to_string().replace('\\', "\\\\"),
+            docs_dir.display().to_string().replace('\\', "\\\\"),
+        );
+        fs::write(&cfg_file, &valid_v1).unwrap();
+
+        let initial = KbConfig::load_from_path(&cfg_file).unwrap();
+        let mut watcher = ConfigWatcher::new(initial);
+        assert_eq!(watcher.generation(), 0);
+        assert!(watcher
+            .get_or_reload()
+            .is_hit_path_blocked(None, "private_v1/notes.md"));
+        assert_eq!(watcher.generation(), 0, "unchanged files must not reload");
+
+        // 1. Valid update to `kb.toml` reloads atomically.
+        let valid_v2 = format!("{valid_v1}\n# updated exclusion\n")
+            .replace("private_v1/**", "private_v2_updated/**");
+        fs::write(&cfg_file, &valid_v2).unwrap();
+        {
+            let reloaded = watcher.get_or_reload();
+            assert!(reloaded.is_hit_path_blocked(None, "private_v2_updated/notes.md"));
+            assert!(!reloaded.is_hit_path_blocked(None, "private_v1/notes.md"));
+            assert!(
+                reloaded.is_hit_path_blocked(None, "private_v1/my_secret.md"),
+                "immutable built-in *secret* rule must remain enforced after reload"
+            );
+        }
+        assert_eq!(watcher.generation(), 1);
+
+        // 2. Valid update to `vocab_file` also triggers hot-reload.
+        fs::write(&vocab_file, r#"["商誉减值", "资产负债表", "自由现金流"]"#).unwrap();
+        let _ = watcher.get_or_reload();
+        assert_eq!(watcher.generation(), 2);
+
+        // 3. Fail-closed negative controls: malformed TOML AND unsafe flag injection (`--evil`)
+        //    MUST be rejected while preserving the previous `private_v2_updated/**` firewall!
+        fs::write(&cfg_file, "this is [[[ broken toml").unwrap();
+        {
+            let preserved = watcher.get_or_reload();
+            assert!(
+                preserved.is_hit_path_blocked(None, "private_v2_updated/notes.md"),
+                "malformed TOML reload must preserve previous valid firewall"
+            );
+        }
+        assert_eq!(watcher.generation(), 2);
+
+        let unsafe_flag = valid_v2.replace("private_v2_updated/**", "--evil-injected-flag");
+        fs::write(&cfg_file, &unsafe_flag).unwrap();
+        {
+            let preserved2 = watcher.get_or_reload();
+            assert!(
+                preserved2.is_hit_path_blocked(None, "private_v2_updated/notes.md"),
+                "flag-injected reload must fail closed and preserve previous valid firewall"
+            );
+        }
+        assert_eq!(watcher.generation(), 2);
+
+        drop(fs::remove_dir_all(&tmp));
     }
 }
