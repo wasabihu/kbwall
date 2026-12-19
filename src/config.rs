@@ -5,17 +5,21 @@ use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 const MAX_READ_FILE_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB file cap
 const MAX_PASSAGE_OUTPUT_BYTES: usize = 128 * 1024; // 128 KiB MCP response cap
 const STREAM_READ_BUF_BYTES: usize = 8 * 1024; // 8 KiB streaming line buffer
 const BINARY_SNIFF_BYTES: u64 = 4096; // First 4 KiB NUL-byte binary check
+const RELOAD_SETTLE_WINDOW: Duration = Duration::from_millis(200);
+const MAX_STAMP_HASH_BYTES: u64 = 1024 * 1024; // 1 MiB cap for inline config hash check
+const FNV1A_128_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
 /// Immutable built-in secret & binary exclusion globs that cannot be weakened by user config.
 pub(crate) const BUILTIN_SECRET_EXCLUDES: &[&str] = &[
@@ -233,23 +237,213 @@ pub(crate) struct KbConfig {
     overlapping_peers: Vec<Vec<usize>>,
 }
 
-type FileStamp = Option<(Option<SystemTime>, u64)>;
-
-fn observe_file_stamp(path: &Path) -> FileStamp {
-    fs::metadata(path)
-        .ok()
-        .map(|meta| (meta.modified().ok(), meta.len()))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObservedFileStamp {
+    mtime: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+    content_hash: Option<u128>,
 }
 
-/// Stat-gated (`~2–3 µs`) fail-closed hot-reloader for long-lived MCP processes.
-/// Checks `fs::metadata` `(mtime, len)` on `config_path` and optional `vocab_file`;
-/// reloads atomically on change, or preserves the previous valid firewall on error.
+type FileStamp = Option<ObservedFileStamp>;
+
+fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(FNV1A_128_PRIME);
+    }
+    hash
+}
+
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    fnv1a_128_update(FNV1A_128_OFFSET, bytes)
+}
+
+fn hash_file_bounded(path: &Path, expected_len: u64) -> Option<u128> {
+    if expected_len > MAX_STAMP_HASH_BYTES {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let mut hash = FNV1A_128_OFFSET;
+    let mut read_total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > MAX_STAMP_HASH_BYTES {
+            return None;
+        }
+        if let Some(chunk) = buf.get(..n) {
+            hash = fnv1a_128_update(hash, chunk);
+        }
+    }
+    Some(hash)
+}
+
+fn observe_file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let content_hash = if meta.is_file() {
+        hash_file_bounded(path, len)
+    } else {
+        None
+    };
+    Some(ObservedFileStamp {
+        mtime: meta.modified().ok(),
+        len,
+        #[cfg(unix)]
+        ctime_secs: meta.ctime(),
+        #[cfg(unix)]
+        ctime_nsec: meta.ctime_nsec(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+        #[cfg(unix)]
+        dev: meta.dev(),
+        content_hash,
+    })
+}
+
+fn is_stamp_settled(cur: &FileStamp, pending: Option<&FileStamp>, now: SystemTime) -> bool {
+    if pending == Some(cur) {
+        return true;
+    }
+    if let Some(obs) = cur {
+        if let Some(mtime) = obs.mtime {
+            if now
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= RELOAD_SETTLE_WINDOW)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true only when `new` preserves every existing source and non-security setting while
+/// strictly tightening at least one security restriction (`allow_passage_read`, `max_read_lines`,
+/// or exclusion rules). Such edits cannot weaken the active firewall even if applied before the
+/// stability window elapses, whereas any partial/truncated or relaxing edit must settle first.
+fn is_strict_security_tightening(old: &KbConfig, new: &KbConfig) -> bool {
+    if old.endpoint != new.endpoint
+        || old.xerj_bin != new.xerj_bin
+        || old.default_scope != new.default_scope
+        || old.enable_cjk_enhance != new.enable_cjk_enhance
+        || old.enable_fuzzy_fallback != new.enable_fuzzy_fallback
+        || old.synonym_groups != new.synonym_groups
+        || old.vocab_file != new.vocab_file
+        || old.groups.len() != new.groups.len()
+        || old
+            .groups
+            .iter()
+            .zip(new.groups.iter())
+            .any(|(a, b)| a.key != b.key || a.label != b.label)
+        || old.sources.len() != new.sources.len()
+    {
+        return false;
+    }
+    if new.allow_passage_read && !old.allow_passage_read {
+        return false;
+    }
+    if new.max_read_lines > old.max_read_lines {
+        return false;
+    }
+    if !old
+        .global_excludes
+        .iter()
+        .all(|pat| new.global_excludes.contains(pat))
+    {
+        return false;
+    }
+
+    let mut tightened = (old.allow_passage_read && !new.allow_passage_read)
+        || new.max_read_lines < old.max_read_lines
+        || new
+            .global_excludes
+            .iter()
+            .any(|pat| !old.global_excludes.contains(pat));
+
+    for old_src in &old.sources {
+        let Some(new_src) = new.sources.iter().find(|s| s.key == old_src.key) else {
+            return false;
+        };
+        if old_src.name != new_src.name
+            || old_src.path != new_src.path
+            || old_src.prefix != new_src.prefix
+            || old_src.group != new_src.group
+            || old_src.default_included != new_src.default_included
+            || old_src.sync_exclude != new_src.sync_exclude
+            || old_src.plan != new_src.plan
+            || old_src.code_analyzer != new_src.code_analyzer
+            || old_src.max_file_mb != new_src.max_file_mb
+            || old_src.sync_timeout_secs != new_src.sync_timeout_secs
+        {
+            return false;
+        }
+        if !old_src
+            .exclude
+            .iter()
+            .all(|pat| new_src.exclude.contains(pat))
+        {
+            return false;
+        }
+        if new_src
+            .exclude
+            .iter()
+            .any(|pat| !old_src.exclude.contains(pat))
+        {
+            tightened = true;
+        }
+    }
+
+    tightened
+}
+
+fn read_and_parse_config_matching_stamp(
+    path: &Path,
+    expected_stamp: FileStamp,
+) -> Result<Option<KbConfig>, String> {
+    if expected_stamp.is_none() && path.exists() {
+        return Ok(None);
+    }
+    let raw_text = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Cannot read config file '{}': {e}. Run `kbwall init` to generate a starter config.",
+            path.display()
+        )
+    })?;
+    if let Some(expected_hash) = expected_stamp.and_then(|s| s.content_hash) {
+        if fnv1a_128(raw_text.as_bytes()) != expected_hash {
+            return Ok(None);
+        }
+    }
+    KbConfig::parse_toml(&raw_text, path).map(Some)
+}
+
+/// Metadata + content-hash gated fail-closed hot-reloader for long-lived MCP processes.
+/// Checks `fs::metadata` (`mtime`, `len`, plus Unix `ctime_ns`, `ino`, `dev`) and a bounded
+/// FNV-1a content hash on `config_path` and optional `vocab_file`; waits for stability
+/// (two consecutive identical observations or `mtime` >= 200ms old, except for strictly
+/// security-tightening edits) before atomically reloading, preserving the previous valid
+/// firewall on any read/parse/validation error.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigWatcher {
     cfg: KbConfig,
     config_stamp: FileStamp,
     vocab_stamp: FileStamp,
+    pending_config: Option<FileStamp>,
+    pending_vocab: Option<FileStamp>,
     generation: u64,
 }
 
@@ -262,6 +456,8 @@ impl ConfigWatcher {
             cfg,
             config_stamp,
             vocab_stamp,
+            pending_config: None,
+            pending_vocab: None,
             generation: 0,
         }
     }
@@ -278,21 +474,65 @@ impl ConfigWatcher {
         let cur_cfg_stamp = observe_file_stamp(&self.cfg.config_path);
         let cur_vocab_stamp = self.cfg.vocab_file.as_deref().and_then(observe_file_stamp);
         if cur_cfg_stamp == self.config_stamp && cur_vocab_stamp == self.vocab_stamp {
+            self.pending_config = None;
+            self.pending_vocab = None;
             return &self.cfg;
         }
 
-        // Record observed stamps before reloading so a persistently broken edit only logs once
-        // until the file is modified again, while keeping the previous valid `self.cfg` intact.
-        self.config_stamp = cur_cfg_stamp;
-        self.vocab_stamp = cur_vocab_stamp;
+        let cfg_changed = cur_cfg_stamp != self.config_stamp;
+        let vocab_changed = cur_vocab_stamp != self.vocab_stamp;
+        let now = SystemTime::now();
+        let cfg_settled =
+            !cfg_changed || is_stamp_settled(&cur_cfg_stamp, self.pending_config.as_ref(), now);
+        let vocab_settled =
+            !vocab_changed || is_stamp_settled(&cur_vocab_stamp, self.pending_vocab.as_ref(), now);
 
-        match KbConfig::load_from_path(&self.cfg.config_path) {
-            Ok(new_cfg) => {
+        if !cfg_settled || !vocab_settled {
+            if cfg_changed && !cfg_settled && vocab_settled {
+                if let Ok(Some(candidate)) =
+                    read_and_parse_config_matching_stamp(&self.cfg.config_path, cur_cfg_stamp)
+                {
+                    if is_strict_security_tightening(&self.cfg, &candidate) {
+                        self.config_stamp = cur_cfg_stamp;
+                        self.vocab_stamp =
+                            candidate.vocab_file.as_deref().and_then(observe_file_stamp);
+                        self.pending_config = None;
+                        self.pending_vocab = None;
+                        self.cfg = candidate;
+                        self.generation = self.generation.wrapping_add(1);
+                        return &self.cfg;
+                    }
+                }
+            }
+            if cfg_changed {
+                self.pending_config = Some(cur_cfg_stamp);
+            }
+            if vocab_changed {
+                self.pending_vocab = Some(cur_vocab_stamp);
+            }
+            return &self.cfg;
+        }
+
+        self.pending_config = None;
+        self.pending_vocab = None;
+
+        match read_and_parse_config_matching_stamp(&self.cfg.config_path, cur_cfg_stamp) {
+            Ok(Some(new_cfg)) => {
+                self.config_stamp = cur_cfg_stamp;
                 self.vocab_stamp = new_cfg.vocab_file.as_deref().and_then(observe_file_stamp);
                 self.cfg = new_cfg;
                 self.generation = self.generation.wrapping_add(1);
             }
+            Ok(None) => {
+                // Concurrent write raced between stamp observation and read; defer so the next
+                // call observes the settled post-write state.
+                self.pending_config = Some(observe_file_stamp(&self.cfg.config_path));
+            }
             Err(e) => {
+                // Record settled invalid stamps so a persistently broken edit only logs once
+                // until the file is modified again, while keeping the previous valid firewall.
+                self.config_stamp = cur_cfg_stamp;
+                self.vocab_stamp = cur_vocab_stamp;
                 eprintln!(
                     "kbwall hot-reload rejected invalid config (keeping previous valid firewall): {e}"
                 );
@@ -639,12 +879,17 @@ impl KbConfig {
     }
 
     /// Return the deduplicated union of `global_excludes`, `src.exclude`, `src.sync_exclude`,
-    /// and automatic `<child_rel>/**` carving patterns for every other configured child source
-    /// whose path resides strictly inside `src.path`.
+    /// and automatic root-anchored `<child_rel>/**` carving patterns for every other configured
+    /// child source whose path resides strictly inside `src.path`.
     ///
-    /// Security invariant: `sync_exclude` and auto-carved child patterns apply ONLY to
-    /// `kbwall sync` (preventing parent indices from double-indexing nested vaults), and
-    /// NEVER shadow child hits in `is_hit_path_blocked` or `validate_read_path`.
+    /// Security & scoping invariant:
+    /// - `xerj autoindex --exclude "<child_rel>/**"` is root-anchored (carving only
+    ///   `<parent>/<child_rel>/` while preserving deeper same-name directories such as
+    ///   `<parent>/nested/<child_rel>/...`).
+    /// - `sync_exclude` and auto-carved child patterns apply ONLY to `kbwall sync` and NEVER
+    ///   enter `src.exclude` / `compiled_excludes` / `is_hit_path_blocked` / `validate_read_path`
+    ///   (whereas explicit user `exclude` rules intentionally keep any-depth `CompiledGlob`
+    ///   semantics for fail-closed security filtering).
     #[allow(dead_code)]
     pub(crate) fn effective_sync_excludes(&self, src: &SourceConfig) -> Vec<String> {
         let mut seen = HashSet::new();
@@ -814,16 +1059,13 @@ impl KbConfig {
 
         let mut matching_sources: Vec<(&SourceConfig, PathBuf, usize)> = Vec::new();
         for src in &self.sources {
-            let dynamic_canon;
-            let root_canon: &Path = if let Some(ref cached) = src.canonical_root {
-                cached.as_path()
-            } else if let Ok(resolved) = fs::canonicalize(&src.path) {
-                dynamic_canon = resolved;
-                dynamic_canon.as_path()
-            } else {
+            // Re-canonicalize each configured source root live on every read check so symlink
+            // retargeting or root removal takes effect immediately; cached `canonical_root` is
+            // reserved for fast search-hit path comparison in `is_hit_path_blocked`.
+            let Ok(root_canon) = fs::canonicalize(&src.path) else {
                 continue;
             };
-            if let Ok(rel) = canonical.strip_prefix(root_canon) {
+            if let Ok(rel) = canonical.strip_prefix(&root_canon) {
                 matching_sources.push((src, rel.to_path_buf(), root_canon.as_os_str().len()));
             }
         }
@@ -1201,23 +1443,24 @@ fn relative_strict_child_path(parent: &SourceConfig, child: &SourceConfig) -> Op
                 .filter(|r| !r.as_os_str().is_empty()),
             _ => None,
         })?;
-    if rel.components().any(|c| {
-        matches!(
-            c,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    }) {
-        return None;
+    let mut segments = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_string_lossy();
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg.into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
     }
-    let normalized = rel
-        .to_string_lossy()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_string();
-    if normalized.is_empty() {
+    if segments.is_empty() {
         None
     } else {
-        Some(normalized)
+        Some(segments.join("/"))
     }
 }
 
@@ -1521,46 +1764,38 @@ fn simple_glob_match_ascii_ci(p: &[u8], t: &[u8]) -> bool {
     pi == p.len()
 }
 
-fn next_lower_char(text: &str, (byte_idx, sub_idx): (usize, u8)) -> Option<(char, (usize, u8))> {
-    let tail = text.get(byte_idx..)?;
-    let raw_ch = tail.chars().next()?;
-    let mut lower = raw_ch.to_lowercase();
-    let ch = lower.nth(usize::from(sub_idx))?;
-    let next_cursor = if lower.next().is_some() {
-        (byte_idx, sub_idx.saturating_add(1))
-    } else {
-        (byte_idx + raw_ch.len_utf8(), 0)
-    };
-    Some((ch, next_cursor))
-}
-
 fn simple_glob_match_unicode_ci(pat_lower: &str, text: &str) -> bool {
+    // Full-string lowercasing preserves context-sensitive Unicode mappings (e.g. Greek word-final
+    // Σ -> ς vs non-final Σ -> σ), keeping `CompiledGlob` 100% equivalent to full-string
+    // `to_lowercase()` matching while pure-ASCII inputs stay on the zero-allocation fast path.
+    let text_lower = text.to_lowercase();
     let mut pi = 0usize;
-    let mut tc = (0usize, 0u8);
-    let mut star: Option<(usize, (usize, u8))> = None;
+    let mut ti = 0usize;
+    let mut star: Option<(usize, usize)> = None;
 
-    while let Some((tch, next_tc)) = next_lower_char(text, tc) {
+    while let Some(tch) = text_lower.get(ti..).and_then(|s| s.chars().next()) {
         let pch = pat_lower.get(pi..).and_then(|s| s.chars().next());
         if let Some(p) = pch {
             if p == '?' || p == tch {
                 pi += p.len_utf8();
-                tc = next_tc;
+                ti += tch.len_utf8();
                 continue;
             }
             if p == '*' {
                 let after_star = pi + p.len_utf8();
-                star = Some((after_star, tc));
+                star = Some((after_star, ti));
                 pi = after_star;
                 continue;
             }
         }
-        if let Some((after_star, star_tc)) = star {
-            let Some((_, next_star_tc)) = next_lower_char(text, star_tc) else {
+        if let Some((after_star, star_ti)) = star {
+            let Some(star_ch) = text_lower.get(star_ti..).and_then(|s| s.chars().next()) else {
                 return false;
             };
-            star = Some((after_star, next_star_tc));
+            let next_star_ti = star_ti + star_ch.len_utf8();
+            star = Some((after_star, next_star_ti));
             pi = after_star;
-            tc = next_star_tc;
+            ti = next_star_ti;
         } else {
             return false;
         }
@@ -2191,10 +2426,18 @@ prefix = "kb-docs"
             .is_hit_path_blocked(None, "private_v1/notes.md"));
         assert_eq!(watcher.generation(), 0, "unchanged files must not reload");
 
-        // 1. Valid update to `kb.toml` reloads atomically.
+        // 1. Valid update to `kb.toml` that removes `private_v1/**` waits for stability
+        //    (first hot observation defers; second consecutive identical observation reloads).
         let valid_v2 = format!("{valid_v1}\n# updated exclusion\n")
             .replace("private_v1/**", "private_v2_updated/**");
-        fs::write(&cfg_file, &valid_v2).unwrap();
+        fs::write(&cfg_file, &valid_v2).expect("write valid_v2");
+        assert!(
+            watcher
+                .get_or_reload()
+                .is_hit_path_blocked(None, "private_v1/notes.md"),
+            "first hot observation of an exclude-removing edit must defer until settled"
+        );
+        assert_eq!(watcher.generation(), 0);
         {
             let reloaded = watcher.get_or_reload();
             assert!(reloaded.is_hit_path_blocked(None, "private_v2_updated/notes.md"));
@@ -2206,15 +2449,19 @@ prefix = "kb-docs"
         }
         assert_eq!(watcher.generation(), 1);
 
-        // 2. Valid update to `vocab_file` also triggers hot-reload.
-        fs::write(&vocab_file, r#"["商誉减值", "资产负债表", "自由现金流"]"#).unwrap();
+        // 2. Valid update to `vocab_file` also triggers hot-reload once settled.
+        fs::write(&vocab_file, r#"["商誉减值", "资产负债表", "自由现金流"]"#)
+            .expect("write vocab_file");
+        let _ = watcher.get_or_reload();
+        assert_eq!(watcher.generation(), 1);
         let _ = watcher.get_or_reload();
         assert_eq!(watcher.generation(), 2);
 
         // 3. Fail-closed negative controls: malformed TOML AND unsafe flag injection (`--evil`)
-        //    MUST be rejected while preserving the previous `private_v2_updated/**` firewall!
-        fs::write(&cfg_file, "this is [[[ broken toml").unwrap();
-        {
+        //    MUST be rejected (both during debounce and once settled) while preserving the
+        //    previous `private_v2_updated/**` firewall!
+        fs::write(&cfg_file, "this is [[[ broken toml").expect("write broken toml");
+        for _ in 0..2 {
             let preserved = watcher.get_or_reload();
             assert!(
                 preserved.is_hit_path_blocked(None, "private_v2_updated/notes.md"),
@@ -2224,8 +2471,8 @@ prefix = "kb-docs"
         assert_eq!(watcher.generation(), 2);
 
         let unsafe_flag = valid_v2.replace("private_v2_updated/**", "--evil-injected-flag");
-        fs::write(&cfg_file, &unsafe_flag).unwrap();
-        {
+        fs::write(&cfg_file, &unsafe_flag).expect("write unsafe_flag");
+        for _ in 0..2 {
             let preserved2 = watcher.get_or_reload();
             assert!(
                 preserved2.is_hit_path_blocked(None, "private_v2_updated/notes.md"),
@@ -2233,6 +2480,549 @@ prefix = "kb-docs"
             );
         }
         assert_eq!(watcher.generation(), 2);
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn glob_greek_final_sigma_and_unicode_full_string_lowercase_equivalence() {
+        const PAT_ALPHA: &[&str] = &[
+            "a", "A", "b", ".", "*", "?", "/", "\\", "**", "**/", "./", " ", "Σ", "σ", "ς", "İ",
+            "i", "ß", "\u{212A}", "k", "é", "E\u{301}", "-", "_",
+        ];
+        const TXT_ALPHA: &[&str] = &[
+            "a", "A", "b", ".", "/", "\\", "./", " ", "Σ", "σ", "ς", "İ", "i", "ß", "\u{212A}",
+            "k", "é", "E\u{301}", "-", "*", "?",
+        ];
+
+        fn ref_simple(pattern: &str, text: &str) -> bool {
+            let p: Vec<char> = pattern.chars().collect();
+            let t: Vec<char> = text.chars().collect();
+            let (mut pi, mut ti) = (0usize, 0usize);
+            let (mut star_p, mut star_t) = (None, 0usize);
+            while ti < t.len() {
+                if pi < p.len() && (p.get(pi) == Some(&'?') || p.get(pi) == t.get(ti)) {
+                    pi += 1;
+                    ti += 1;
+                } else if pi < p.len() && p.get(pi) == Some(&'*') {
+                    star_p = Some(pi);
+                    star_t = ti;
+                    pi += 1;
+                } else if let Some(sp) = star_p {
+                    pi = sp + 1;
+                    star_t += 1;
+                    ti = star_t;
+                } else {
+                    return false;
+                }
+            }
+            while pi < p.len() && p.get(pi) == Some(&'*') {
+                pi += 1;
+            }
+            pi == p.len()
+        }
+
+        fn ref_match_segments(pat: &[&str], path: &[&str]) -> bool {
+            let (m, n) = (pat.len(), path.len());
+            let mut dp = vec![vec![false; n + 1]; m + 1];
+            if let Some(cell) = dp.first_mut().and_then(|r| r.first_mut()) {
+                *cell = true;
+            }
+            for i in 1..=m {
+                if pat.get(i - 1) == Some(&"**") {
+                    let prev = dp
+                        .get(i - 1)
+                        .and_then(|r| r.first())
+                        .copied()
+                        .unwrap_or(false);
+                    if let Some(cell) = dp.get_mut(i).and_then(|r| r.first_mut()) {
+                        *cell = prev;
+                    }
+                }
+            }
+            for i in 1..=m {
+                let p_seg = pat.get(i - 1).copied().unwrap_or("");
+                for j in 1..=n {
+                    let matched = if p_seg == "**" {
+                        dp.get(i - 1)
+                            .and_then(|r| r.get(j))
+                            .copied()
+                            .unwrap_or(false)
+                            || dp
+                                .get(i)
+                                .and_then(|r| r.get(j - 1))
+                                .copied()
+                                .unwrap_or(false)
+                    } else {
+                        let t_seg = path.get(j - 1).copied().unwrap_or("");
+                        dp.get(i - 1)
+                            .and_then(|r| r.get(j - 1))
+                            .copied()
+                            .unwrap_or(false)
+                            && ref_simple(p_seg, t_seg)
+                    };
+                    if let Some(cell) = dp.get_mut(i).and_then(|r| r.get_mut(j)) {
+                        *cell = matched;
+                    }
+                }
+            }
+            dp.get(m).and_then(|r| r.get(n)).copied().unwrap_or(false)
+        }
+
+        fn ref_path_matches_glob(rel_path: &str, file_name: &str, pattern: &str) -> bool {
+            let mut pat = pattern.trim().replace('\\', "/").to_lowercase();
+            while let Some(stripped) = pat.strip_prefix("./") {
+                pat = stripped.to_string();
+            }
+            pat = pat.trim_start_matches('/').to_string();
+            if pat.is_empty() {
+                return false;
+            }
+            if pat.ends_with('/') {
+                pat.push_str("**");
+            }
+            let rel_norm = rel_path
+                .trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_lowercase();
+            let name_norm = file_name.trim().to_lowercase();
+            if !pat.contains('/') {
+                if ref_simple(&pat, &name_norm) {
+                    return true;
+                }
+                return rel_norm.split('/').any(|seg| ref_simple(&pat, seg));
+            }
+            let pattern_parts: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            let target_parts: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
+            if ref_match_segments(&pattern_parts, &target_parts) {
+                return true;
+            }
+            if pattern_parts.last() == Some(&"**") && pattern_parts.first() != Some(&"**") {
+                let mut with_prefix = Vec::with_capacity(pattern_parts.len() + 1);
+                with_prefix.push("**");
+                with_prefix.extend_from_slice(&pattern_parts);
+                return ref_match_segments(&with_prefix, &target_parts);
+            }
+            false
+        }
+
+        // Exact regression cases for Greek word-final Σ -> ς vs non-final Σ -> σ.
+        for (pat, rel, name) in [
+            ("ΑΡΧΕΙΟΣ/", "ΑΡΧΕΙΟΣ/x.md", "x.md"),
+            ("λογος", "notes/ΛΟΓΟΣ", "ΛΟΓΟΣ"),
+            ("*ΟΣ.md", "notes/ΛΟΓΟΣ.md", "ΛΟΓΟΣ.md"),
+            ("ΛΟΓΟΣ.md", "ΛΟΓΟΣ.md", "ΛΟΓΟΣ.md"),
+        ] {
+            assert!(
+                path_matches_glob(rel, name, pat),
+                "path_matches_glob must match pat={pat:?} rel={rel:?}"
+            );
+            assert!(
+                CompiledGlob::compile(pat).matches(rel, name),
+                "CompiledGlob must match pat={pat:?} rel={rel:?}"
+            );
+        }
+
+        // End-to-end firewall regression: `exclude = ["ΑΡΧΕΙΟΣ/"]` must block both search hits
+        // and `validate_read_path`.
+        let tmp = env::temp_dir().join(format!("kbwall_sigma_test_{}", std::process::id()));
+        let arch = tmp.join("ΑΡΧΕΙΟΣ");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&arch).expect("create greek dir");
+        let secret_md = arch.join("x.md");
+        fs::write(&secret_md, "top secret\n").expect("write greek file");
+        let toml_cfg = format!(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "gr"
+name = "Greek"
+path = "{}"
+prefix = "kb-gr"
+exclude = ["ΑΡΧΕΙΟΣ/"]
+"#,
+            tmp.display().to_string().replace('\\', "\\\\")
+        );
+        let cfg = KbConfig::parse_toml(&toml_cfg, Path::new("greek.toml")).expect("parse config");
+        assert!(cfg.is_hit_path_blocked(cfg.sources.first(), "ΑΡΧΕΙΟΣ/x.md"));
+        assert!(cfg.validate_read_path(&secret_md).is_err());
+        drop(fs::remove_dir_all(&tmp));
+
+        // Differential equivalence against full-string `to_lowercase()` reference matcher across
+        // Unicode edge cases (Σ/σ/ς, İ/i, ß, Kelvin sign U+212A, combining accents).
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_below = |n: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % (n as u64)) as usize
+        };
+
+        for _ in 0..25_000 {
+            let plen = next_below(9);
+            let mut pat = String::new();
+            for _ in 0..plen {
+                if let Some(tok) = PAT_ALPHA.get(next_below(PAT_ALPHA.len())) {
+                    pat.push_str(tok);
+                }
+            }
+            let tlen = next_below(11);
+            let mut rel = String::new();
+            for _ in 0..tlen {
+                if let Some(tok) = TXT_ALPHA.get(next_below(TXT_ALPHA.len())) {
+                    rel.push_str(tok);
+                }
+            }
+            let name = rel.rsplit(['/', '\\']).next().unwrap_or("");
+            let expected = ref_path_matches_glob(&rel, name, &pat);
+            assert_eq!(
+                path_matches_glob(&rel, name, &pat),
+                expected,
+                "path_matches_glob diverged for pat={pat:?} rel={rel:?}"
+            );
+            assert_eq!(
+                CompiledGlob::compile(&pat).matches(&rel, name),
+                expected,
+                "CompiledGlob diverged for pat={pat:?} rel={rel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_watcher_defers_truncated_partial_write_and_reloads_same_len_same_mtime_edits() {
+        let tmp = env::temp_dir().join(format!("kbwall_watcher_p2_{}", std::process::id()));
+        let docs = tmp.join("docs");
+        let priv_dir = docs.join("private");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&priv_dir).expect("create private dir");
+        let secret_file = priv_dir.join("plan.md");
+        fs::write(&secret_file, "secret plan\n").expect("write secret plan");
+        let cfg_file = tmp.join("kb.toml");
+
+        // --- Part 1 (P2-1): truncated valid TOML prefix dropping `exclude` must NOT reload ---
+        let full = format!(
+            "[[sources]]\nkey = \"docs\"\nname = \"Docs\"\npath = \"{}\"\nprefix = \"kb-docs\"\nexclude = [\"private/**\"]\n# trailing comment v2\n",
+            docs.display().to_string().replace('\\', "\\\\")
+        );
+        let v1 = full.replace("# trailing comment v2\n", "");
+        fs::write(&cfg_file, &v1).expect("write v1");
+        let mut watcher = ConfigWatcher::new(KbConfig::load_from_path(&cfg_file).expect("load v1"));
+        {
+            let cur = watcher.get_or_reload();
+            assert!(cur.is_hit_path_blocked(cur.sources.first(), "private/plan.md"));
+        }
+
+        let cut = full.find("exclude").expect("locate exclude line");
+        let truncated = full.get(..cut).expect("slice truncated prefix");
+        fs::write(&cfg_file, truncated).expect("write truncated prefix");
+        {
+            let cfg_mid = watcher.get_or_reload();
+            assert!(
+                cfg_mid.is_hit_path_blocked(cfg_mid.sources.first(), "private/plan.md"),
+                "truncated partial write must NOT drop active exclude during write window"
+            );
+            assert!(
+                cfg_mid.read_passage(&secret_file, 1, None).is_err(),
+                "kb_read must stay blocked during partial-write window"
+            );
+        }
+        assert_eq!(watcher.generation(), 0);
+
+        // Writer finishes full file; stays protected and reloads once settled.
+        fs::write(&cfg_file, &full).expect("write full");
+        let _ = watcher.get_or_reload();
+        let after = watcher.get_or_reload();
+        assert!(after.is_hit_path_blocked(after.sources.first(), "private/plan.md"));
+        assert_eq!(watcher.generation(), 1);
+
+        // Repeat partial-write window after reload: still blocked!
+        fs::write(&cfg_file, truncated).expect("write truncated again");
+        assert!(watcher
+            .get_or_reload()
+            .read_passage(&secret_file, 1, None)
+            .is_err());
+        assert_eq!(watcher.generation(), 1);
+
+        // Aged mtime (>= 200ms) settles on first observation without needing a second call.
+        fs::write(&cfg_file, &full).expect("restore full");
+        let settled_mtime = SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("past timestamp");
+        fs::File::options()
+            .write(true)
+            .open(&cfg_file)
+            .expect("open cfg_file")
+            .set_modified(settled_mtime)
+            .expect("backdate mtime");
+        // Clear pending via restoring full, then write an aged relaxing edit and verify 1-call reload.
+        let _ = watcher.get_or_reload();
+        let _ = watcher.get_or_reload();
+        let gen_before_aged = watcher.generation();
+        fs::write(&cfg_file, truncated).expect("write aged edit");
+        fs::File::options()
+            .write(true)
+            .open(&cfg_file)
+            .expect("open cfg_file")
+            .set_modified(settled_mtime)
+            .expect("backdate mtime");
+        let aged_cfg = watcher.get_or_reload();
+        assert!(
+            !aged_cfg.is_hit_path_blocked(aged_cfg.sources.first(), "private/plan.md"),
+            "edit with mtime >= 200ms old must reload on first observation"
+        );
+        assert_eq!(watcher.generation(), gen_before_aged + 1);
+
+        // Strictly security-tightening edit (re-adding `private/**`) takes effect immediately.
+        fs::write(&cfg_file, &full).expect("write tightening edit");
+        let tightened = watcher.get_or_reload();
+        assert!(
+            tightened.is_hit_path_blocked(tightened.sources.first(), "private/plan.md"),
+            "strictly security-tightening edit must apply immediately"
+        );
+        assert_eq!(watcher.generation(), gen_before_aged + 2);
+
+        // --- Part 2 (P2-2): same-length, same-mtime edit MUST be detected and reloaded ---
+        let mk_same_len = |pat: &str| {
+            format!(
+                "[security]\nexclude = [\"{pat}\"]\n[[sources]]\nkey = \"docs\"\nname = \"Docs\"\npath = \"{}\"\nprefix = \"kb-docs\"\n",
+                docs.display().to_string().replace('\\', "\\\\")
+            )
+        };
+        let same_v1 = mk_same_len("aaaaaaa/**");
+        let same_v2 = mk_same_len("private/**");
+        assert_eq!(same_v1.len(), same_v2.len());
+        fs::write(&cfg_file, &same_v1).expect("write same_v1");
+        let preserved_mtime = SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("past timestamp");
+        fs::File::options()
+            .write(true)
+            .open(&cfg_file)
+            .expect("open cfg_file")
+            .set_modified(preserved_mtime)
+            .expect("set mtime v1");
+        let mut w2 = ConfigWatcher::new(KbConfig::load_from_path(&cfg_file).expect("load same_v1"));
+        let stamp_v1 = observe_file_stamp(&cfg_file).expect("stamp v1");
+
+        // Overwrite with identical length and identical mtime (`cp -p` / `touch -r` / coarse FS).
+        fs::write(&cfg_file, &same_v2).expect("write same_v2");
+        fs::File::options()
+            .write(true)
+            .open(&cfg_file)
+            .expect("open cfg_file")
+            .set_modified(preserved_mtime)
+            .expect("restore identical mtime");
+        let stamp_v2 = observe_file_stamp(&cfg_file).expect("stamp v2");
+        assert_eq!(stamp_v1.len, stamp_v2.len);
+        assert_eq!(stamp_v1.mtime, stamp_v2.mtime);
+        assert_ne!(
+            stamp_v1.content_hash, stamp_v2.content_hash,
+            "content hash must distinguish same-length same-mtime edits"
+        );
+        assert!(
+            w2.get_or_reload()
+                .is_hit_path_blocked(None, "private/plan.md"),
+            "same-length same-mtime edit must trigger hot reload"
+        );
+        assert_eq!(w2.generation(), 1);
+
+        // Fresh (un-aged) same-length same-mtime edit also reloads once settled on 2nd observation.
+        let same_v3 = mk_same_len("secrets/**");
+        assert_eq!(same_v2.len(), same_v3.len());
+        fs::write(&cfg_file, &same_v2).expect("write fresh same_v2");
+        let fresh_mtime = fs::metadata(&cfg_file)
+            .expect("stat fresh")
+            .modified()
+            .expect("fresh mtime");
+        let mut w3 =
+            ConfigWatcher::new(KbConfig::load_from_path(&cfg_file).expect("load fresh v2"));
+        fs::write(&cfg_file, &same_v3).expect("write fresh same_v3");
+        fs::File::options()
+            .write(true)
+            .open(&cfg_file)
+            .expect("open cfg_file")
+            .set_modified(fresh_mtime)
+            .expect("restore fresh mtime");
+        let _ = w3.get_or_reload();
+        assert!(w3
+            .get_or_reload()
+            .is_hit_path_blocked(None, "secrets/plan.md"));
+        assert_eq!(w3.generation(), 1);
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_read_path_re_canonicalizes_live_after_source_symlink_retarget() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = env::temp_dir().join(format!("kbwall_symlink_retarget_{}", std::process::id()));
+        let vault_a = tmp.join("vault_a");
+        let vault_b = tmp.join("vault_b");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&vault_a).expect("create vault_a");
+        fs::create_dir_all(&vault_b).expect("create vault_b");
+        let old_doc = vault_a.join("old.md");
+        let new_doc = vault_b.join("new.md");
+        fs::write(&old_doc, "A-old\n").expect("write old.md");
+        fs::write(&new_doc, "B-new\n").expect("write new.md");
+
+        let link = tmp.join("notes");
+        symlink(&vault_a, &link).expect("symlink notes -> vault_a");
+
+        let toml_cfg = format!(
+            "[[sources]]\nkey = \"n\"\nname = \"N\"\npath = \"{}\"\nprefix = \"kb-n\"\n",
+            link.display()
+        );
+        let cfg = KbConfig::parse_toml(&toml_cfg, Path::new("symlink.toml")).expect("parse cfg");
+        assert!(cfg.read_passage(&old_doc, 1, None).is_ok());
+        assert!(cfg.read_passage(&new_doc, 1, None).is_err());
+
+        // Retarget symlink from vault_a to vault_b without reloading config.
+        fs::remove_file(&link).expect("remove old symlink");
+        symlink(&vault_b, &link).expect("symlink notes -> vault_b");
+
+        let err_old = cfg
+            .read_passage(&old_doc, 1, None)
+            .expect_err("retargeted old vault_a path must be denied immediately");
+        assert!(err_old.contains("outside all configured"));
+        let ok_new = cfg
+            .read_passage(&link.join("new.md"), 1, None)
+            .expect("retargeted new vault_b path must be readable immediately");
+        assert!(ok_new.contains("B-new"));
+
+        // Removing the symlink entirely must fail closed for both targets.
+        fs::remove_file(&link).expect("remove symlink");
+        assert!(cfg.validate_read_path(&old_doc).is_err());
+        assert!(cfg.validate_read_path(&new_doc).is_err());
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn nested_child_auto_carving_is_root_anchored_and_preserves_deep_same_name_parent_dirs() {
+        let tmp = env::temp_dir().join(format!("kbwall_nested_anchor_{}", std::process::id()));
+        let parent_dir = tmp.join("vault");
+        let child_dir = parent_dir.join("child");
+        let child_internal = child_dir.join("internal");
+        let deep_same_name = parent_dir.join("nested").join("child");
+        let deep_same_name_internal = deep_same_name.join("internal");
+        let sibling_prefix = parent_dir.join("child_other").join("internal");
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&child_internal).expect("create child_internal");
+        fs::create_dir_all(&deep_same_name_internal).expect("create deep_same_name_internal");
+        fs::create_dir_all(&sibling_prefix).expect("create sibling_prefix");
+
+        let child_pub = child_dir.join("public.md");
+        let child_hidden_doc = child_internal.join("hidden.md");
+        let deep_doc = deep_same_name.join("deep.md");
+        let deep_int_doc = deep_same_name_internal.join("deep_ok.md");
+        let sibling_doc = sibling_prefix.join("sib.md");
+        let deep_env = deep_same_name.join(".env");
+        fs::write(&child_pub, "child public\n").expect("write child_pub");
+        fs::write(&child_hidden_doc, "child internal\n").expect("write child_hidden_doc");
+        fs::write(&deep_doc, "parent deep doc\n").expect("write deep_doc");
+        fs::write(&deep_int_doc, "parent deep non-child doc\n").expect("write deep_int_doc");
+        fs::write(&sibling_doc, "parent sibling doc\n").expect("write sibling_doc");
+        fs::write(&deep_env, "SECRET=1\n").expect("write deep_env");
+
+        let mk_toml = |parent_exclude: &str| {
+            format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "parent"
+name = "Parent"
+path = "{}"
+prefix = "kb-parent"
+exclude = {parent_exclude}
+
+[[sources]]
+key = "child"
+name = "Child"
+path = "{}"
+prefix = "kb-child"
+exclude = ["internal/**"]
+"#,
+                parent_dir.display().to_string().replace('\\', "\\\\"),
+                child_dir.display().to_string().replace('\\', "\\\\"),
+            )
+        };
+
+        // 1. Default auto-carving (no user `parent.exclude`): emits root-anchored `child/**`
+        //    ONLY in `effective_sync_excludes`, never shadowing child or parent's deeper
+        //    `nested/child/...` directory.
+        let cfg = KbConfig::parse_toml(&mk_toml("[]"), Path::new("auto_carve.toml"))
+            .expect("parse auto_carve");
+        let parent_src = cfg
+            .sources
+            .iter()
+            .find(|s| s.key == "parent")
+            .expect("find parent");
+        let child_src = cfg
+            .sources
+            .iter()
+            .find(|s| s.key == "child")
+            .expect("find child");
+
+        let sync_ex = cfg.effective_sync_excludes(parent_src);
+        assert!(sync_ex.iter().any(|p| p == "child/**"));
+        assert!(!cfg
+            .effective_sync_excludes(child_src)
+            .iter()
+            .any(|p| p == "child/**"));
+        assert_eq!(parent_src.exclude.len(), 0);
+        assert_eq!(cfg.shadowed_source_warnings().len(), 0);
+
+        // Parent's deeper same-name dir (`nested/child/...`) and sibling (`child_other/...`)
+        // MUST NOT be blocked by auto-carved `child/**` or child's `exclude = ["internal/**"]`.
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "nested/child/deep.md"));
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "nested/child/internal/deep_ok.md"));
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "child_other/internal/sib.md"));
+        let (_, owner_deep) = cfg
+            .validate_read_path(&deep_doc)
+            .expect("parent deep doc readable");
+        assert_eq!(owner_deep.key, "parent");
+        let (_, owner_deep_int) = cfg
+            .validate_read_path(&deep_int_doc)
+            .expect("parent deep_int_doc readable");
+        assert_eq!(owner_deep_int.key, "parent");
+        assert!(cfg.validate_read_path(&sibling_doc).is_ok());
+
+        // Actual child source: normal docs allowed, child's `internal/**` fail-closed under both
+        // child and parent (deny-wins), and built-in `.env` blocked everywhere.
+        assert!(!cfg.is_hit_path_blocked(Some(child_src), "public.md"));
+        assert!(!cfg.is_hit_path_blocked(Some(parent_src), "child/public.md"));
+        assert!(cfg.is_hit_path_blocked(Some(child_src), "internal/hidden.md"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "child/internal/hidden.md"));
+        assert!(cfg.is_hit_path_blocked(Some(parent_src), "nested/child/.env"));
+        let (_, owner_child) = cfg
+            .validate_read_path(&child_pub)
+            .expect("child public readable");
+        assert_eq!(owner_child.key, "child");
+        assert!(cfg.validate_read_path(&child_hidden_doc).is_err());
+        assert!(cfg.validate_read_path(&deep_env).is_err());
+
+        // 2. Explicit user `exclude = ["child/**"]` retains any-depth `CompiledGlob` semantics
+        //    and emits a `shadowed_source_warnings()` diagnostic.
+        let cfg_user_ex =
+            KbConfig::parse_toml(&mk_toml(r#"["child/**"]"#), Path::new("user_ex.toml"))
+                .expect("parse user_ex");
+        let parent_ex_src = cfg_user_ex
+            .sources
+            .iter()
+            .find(|s| s.key == "parent")
+            .expect("find parent_ex");
+        assert!(cfg_user_ex.is_hit_path_blocked(Some(parent_ex_src), "child/public.md"));
+        assert!(cfg_user_ex.is_hit_path_blocked(Some(parent_ex_src), "nested/child/deep.md"));
+        assert_eq!(cfg_user_ex.shadowed_source_warnings().len(), 1);
 
         drop(fs::remove_dir_all(&tmp));
     }
