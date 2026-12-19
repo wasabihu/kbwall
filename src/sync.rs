@@ -7,6 +7,8 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,11 +16,12 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_CHILD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CHILD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_SYNC_JOBS: usize = 4;
 const MAX_SYNC_JOBS: usize = 8;
 const GIT_WALK_FILE_BUDGET: usize = 10_000;
 const NON_GIT_WALK_FILE_BUDGET: usize = 25_000;
+const RACY_FINGERPRINT_WINDOW_NS: u128 = 2_000_000_000;
 const MAX_VOCAB_TERMS: usize = 4_000;
 const VOCAB_PER_SOURCE_FETCH_SIZE: usize = 400;
 
@@ -77,10 +80,11 @@ pub(crate) fn find_xerj_binary(cfg: &KbConfig) -> Result<PathBuf, String> {
     Err("Could not find `xerj` binary. Install via `curl -fsSL https://xerj.org/get | sh` or set engine.xerj_bin in kb.toml.".to_string())
 }
 
-fn parse_xerj_done(stdout: &str) -> HashMap<String, String> {
+fn parse_xerj_done(output: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    for line in stdout.lines() {
+    for line in output.lines() {
         if let Some(rest) = line.strip_prefix("xerj-done ") {
+            map.clear();
             for tok in rest.split_whitespace() {
                 if let Some((k, v)) = tok.split_once('=') {
                     map.insert(k.to_string(), v.to_string());
@@ -89,6 +93,65 @@ fn parse_xerj_done(stdout: &str) -> HashMap<String, String> {
         }
     }
     map
+}
+
+/// Parse the terminal `xerj-done` key-value summary from stderr first (where real `xerj`
+/// emits progress/terminal lines under `--progress plain`), falling back to stdout for
+/// compatibility with test stubs.
+fn parse_xerj_done_from_streams(stderr: &str, stdout: &str) -> HashMap<String, String> {
+    let from_err = parse_xerj_done(stderr);
+    if !from_err.is_empty() {
+        return from_err;
+    }
+    parse_xerj_done(stdout)
+}
+
+/// Return `true` only when exit code `3` carries an explicit benign `xerj-done` terminal line.
+///
+/// Per `xerj autoindex --help`:
+/// - `completed-with-junk` and `files-removed` (`ok=true`) are finished searchable runs;
+/// - `unchanged` / `already-up-to-date` (`ok=true`) are accepted as benign no-op synonyms;
+/// - `stale-resume-plan` (`ok=false`), `catalog-alias-sweep-failed` (requires rerun to clean
+///   catalog aliases), empty summaries, and any unknown reason MUST fail closed so they are
+///   never marked successful or cached for fast-skip.
+fn is_benign_exit3_done(done: &HashMap<String, String>) -> bool {
+    done.get("ok").map(String::as_str) == Some("true")
+        && matches!(
+            done.get("reason").map(String::as_str),
+            Some("completed-with-junk" | "files-removed" | "unchanged" | "already-up-to-date")
+        )
+}
+
+fn read_bounded_tail<R: Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(slice) = chunk.get(..n) else {
+                    break;
+                };
+                if slice.len() >= max_bytes {
+                    buf.clear();
+                    let start = slice.len().saturating_sub(max_bytes);
+                    if let Some(tail) = slice.get(start..) {
+                        buf.extend_from_slice(tail);
+                    }
+                } else {
+                    let total = buf.len().saturating_add(slice.len());
+                    if total > max_bytes {
+                        let drop_len = total.saturating_sub(max_bytes).min(buf.len());
+                        buf.drain(..drop_len);
+                    }
+                    buf.extend_from_slice(slice);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 struct CommandOutcome {
@@ -109,18 +172,14 @@ fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<CommandOutco
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stdout_pipe {
-            drop(r.take(MAX_CHILD_OUTPUT_BYTES).read_to_end(&mut buf));
-        }
-        String::from_utf8_lossy(&buf).to_string()
+        stdout_pipe.map_or_else(String::new, |r| {
+            read_bounded_tail(r, MAX_CHILD_OUTPUT_BYTES)
+        })
     });
     let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(r) = stderr_pipe {
-            drop(r.take(MAX_CHILD_OUTPUT_BYTES).read_to_end(&mut buf));
-        }
-        String::from_utf8_lossy(&buf).to_string()
+        stderr_pipe.map_or_else(String::new, |r| {
+            read_bounded_tail(r, MAX_CHILD_OUTPUT_BYTES)
+        })
     });
 
     let deadline = Instant::now() + timeout;
@@ -307,7 +366,10 @@ pub(crate) fn build_autoindex_command(
         .arg("--prefix")
         .arg(&src.prefix)
         .arg("--no-graph")
-        .arg("--quiet")
+        .arg("--progress")
+        .arg("plain")
+        .arg("--progress-interval")
+        .arg("30")
         .arg("--yes")
         .arg("--disable-feedback")
         .env("XERJ_DISABLE_FEEDBACK", "true");
@@ -437,12 +499,79 @@ fn metadata_mtime_ns(meta: &fs::Metadata) -> u128 {
     meta.modified().map_or(0, system_time_ns)
 }
 
+fn metadata_mtime_epoch_ns(meta: &fs::Metadata) -> Option<u128> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn metadata_ctime_ns(meta: &fs::Metadata) -> u128 {
+    #[cfg(unix)]
+    {
+        let total = i128::from(meta.ctime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(meta.ctime_nsec()));
+        u128::try_from(total).unwrap_or_else(|_| u128::MAX.wrapping_sub(total.unsigned_abs()))
+    }
+    #[cfg(not(unix))]
+    {
+        metadata_mtime_ns(meta)
+    }
+}
+
+fn metadata_ctime_epoch_ns(meta: &fs::Metadata) -> Option<u128> {
+    #[cfg(unix)]
+    {
+        let total = i128::from(meta.ctime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(meta.ctime_nsec()));
+        u128::try_from(total).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        metadata_mtime_epoch_ns(meta)
+    }
+}
+
+fn metadata_ino(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+fn metadata_latest_epoch_ns(meta: &fs::Metadata) -> u128 {
+    metadata_mtime_epoch_ns(meta)
+        .unwrap_or(0)
+        .max(metadata_ctime_epoch_ns(meta).unwrap_or(0))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceFingerprint {
+    hex: String,
+    racy: bool,
+}
+
 struct WalkExcludeMatcher {
+    /// Root-anchored directory prefixes from `--exclude` (case-sensitive), e.g. `child/**` -> `child`.
     rel_dir_prefixes: HashSet<String>,
+    /// Any-depth directory names from `--exclude` (case-sensitive), e.g. `**/gen/**` -> `gen`.
     any_depth_dirs: HashSet<String>,
+    /// Single-segment file globs from `--exclude` (case-sensitive), e.g. `*.log`.
     basename_patterns: Vec<String>,
-    /// `(optional_static_lead_prefix, full_pattern)` for remaining multi-segment wildcard globs.
+    /// Remaining multi-segment file globs from `--exclude` (case-sensitive).
     complex_path_patterns: Vec<(Option<String>, String)>,
+    /// Root-anchored literal directory rules from root `.gitignore` (case-sensitive).
+    gitignore_rel_dir_prefixes: HashSet<String>,
+    /// Any-depth literal directory rules from root `.gitignore` (case-sensitive).
+    gitignore_any_depth_dirs: HashSet<String>,
+    /// Whether `<built-in>:node_modules/` may be pruned (disabled whenever `.xerjignore` exists).
+    skip_node_modules: bool,
 }
 
 impl WalkExcludeMatcher {
@@ -453,12 +582,14 @@ impl WalkExcludeMatcher {
         let mut complex_path_patterns = Vec::new();
 
         for raw in excludes {
-            let mut pat = raw.trim().replace('\\', "/").to_ascii_lowercase();
+            let mut pat = raw.trim().replace('\\', "/");
             while let Some(s) = pat.strip_prefix("./") {
                 pat = s.to_string();
             }
             pat = pat.trim_start_matches('/').to_string();
-            if pat.is_empty() {
+            if pat.is_empty() || pat.contains('[') {
+                // Fail-closed on character-class globs: keep matching files in the fingerprint
+                // rather than risking false exclusion.
                 continue;
             }
             if let Some(after_any) = pat.strip_prefix("**/") {
@@ -506,12 +637,48 @@ impl WalkExcludeMatcher {
             any_depth_dirs,
             basename_patterns,
             complex_path_patterns,
+            gitignore_rel_dir_prefixes: HashSet::new(),
+            gitignore_any_depth_dirs: HashSet::new(),
+            skip_node_modules: true,
         }
     }
 
-    /// Hash root `.gitignore` and absorb non-wildcard, non-negated directory ignore rules
-    /// so `.gitignore`d bulk folders (matching `xerj autoindex`) are skipped in O(1).
-    fn absorb_root_gitignore(&mut self, root: &Path, hasher: &mut FingerprintHasher) {
+    /// Hash root `.xerjignore` and `.gitignore` and absorb only unambiguous, case-sensitive,
+    /// non-negated literal directory rules from root `.gitignore` when `.xerjignore` is absent.
+    /// Fails closed (keeps directories in the fingerprint) whenever negation, wildcards,
+    /// `.xerjignore`, or oversized/non-UTF-8 ignore files could re-include paths.
+    fn absorb_root_ignore_files(
+        &mut self,
+        root: &Path,
+        hasher: &mut FingerprintHasher,
+        max_epoch_ts_ns: &mut u128,
+        allow_gitignore_rules: bool,
+    ) {
+        let xi_path = root.join(".xerjignore");
+        hasher.update_str("root-xerjignore");
+        let root_has_xerjignore = if let Ok(meta) = fs::symlink_metadata(&xi_path) {
+            hasher.update_u64(1);
+            hasher.update_u64(meta.len());
+            hasher.update_u128(metadata_mtime_ns(&meta));
+            hasher.update_u128(metadata_ctime_ns(&meta));
+            hasher.update_u64(metadata_ino(&meta));
+            *max_epoch_ts_ns = (*max_epoch_ts_ns).max(metadata_latest_epoch_ns(&meta));
+            if meta.is_file() && meta.len() <= 65_536 {
+                if let Ok(bytes) = fs::read(&xi_path) {
+                    hasher.update_bytes(&bytes);
+                }
+            }
+            true
+        } else {
+            hasher.update_u64(0);
+            false
+        };
+        if root_has_xerjignore {
+            // `.xerjignore` outranks `.gitignore` and built-in rules (and can `!`-reinclude them),
+            // so fail closed by disabling built-in `node_modules` and `.gitignore` pruning.
+            self.skip_node_modules = false;
+        }
+
         let gi_path = root.join(".gitignore");
         hasher.update_str("root-gitignore");
         let Ok(meta) = fs::symlink_metadata(&gi_path) else {
@@ -521,6 +688,9 @@ impl WalkExcludeMatcher {
         hasher.update_u64(1);
         hasher.update_u64(meta.len());
         hasher.update_u128(metadata_mtime_ns(&meta));
+        hasher.update_u128(metadata_ctime_ns(&meta));
+        hasher.update_u64(metadata_ino(&meta));
+        *max_epoch_ts_ns = (*max_epoch_ts_ns).max(metadata_latest_epoch_ns(&meta));
         if !meta.is_file() || meta.len() > 65_536 {
             return;
         }
@@ -528,90 +698,85 @@ impl WalkExcludeMatcher {
             return;
         };
         hasher.update_bytes(&bytes);
+        if !allow_gitignore_rules || root_has_xerjignore {
+            return;
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             return;
         };
 
-        let mut negated_roots: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(neg) = trimmed.strip_prefix('!') {
-                let clean = neg.trim_matches('/').to_ascii_lowercase();
-                if !clean.is_empty() {
-                    negated_roots.push(clean);
-                }
-            }
+        // Fail closed on any negation rule in `.gitignore` so a negated subpath or wildcard
+        // can never be silently dropped by directory pruning.
+        if text.lines().any(|line| line.trim().starts_with('!')) {
+            return;
         }
 
         for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty()
                 || trimmed.starts_with('#')
-                || trimmed.starts_with('!')
                 || trimmed.contains('*')
                 || trimmed.contains('?')
                 || trimmed.contains('[')
+                || trimmed.contains('\\')
             {
                 continue;
             }
-            let clean = trimmed
-                .replace('\\', "/")
-                .trim_matches('/')
-                .to_ascii_lowercase();
+            let clean = trimmed.trim_matches('/');
             if clean.is_empty() {
                 continue;
             }
-            let has_negation = negated_roots.iter().any(|n| {
-                n == &clean
-                    || n.starts_with(&format!("{clean}/"))
-                    || clean.starts_with(&format!("{n}/"))
-            });
-            if has_negation {
-                continue;
-            }
-            self.rel_dir_prefixes.insert(clean.clone());
-            if !trimmed.starts_with('/') && !clean.contains('/') {
-                self.any_depth_dirs.insert(clean);
+            let anchored = trimmed.starts_with('/') || clean.contains('/');
+            self.gitignore_rel_dir_prefixes.insert(clean.to_string());
+            if !anchored {
+                self.gitignore_any_depth_dirs.insert(clean.to_string());
             }
         }
     }
 
-    fn is_dir_excluded(&self, dir_name: &str, rel_path: &str) -> bool {
+    fn is_dir_excluded(
+        &self,
+        dir_name: &str,
+        rel_path: &str,
+        dir_path: Option<&Path>,
+        allow_gitignore_prune: bool,
+        allow_node_modules_prune: bool,
+    ) -> bool {
         if is_always_skipped_dir(dir_name) {
             return true;
         }
-        let name_lower = dir_name.to_ascii_lowercase();
-        if self.any_depth_dirs.contains(&name_lower) {
+        if allow_node_modules_prune && self.skip_node_modules && dir_name == "node_modules" {
             return true;
         }
-        let rel_lower = rel_path.to_ascii_lowercase();
-        if self.rel_dir_prefixes.contains(&rel_lower) {
+        if self.any_depth_dirs.contains(dir_name) || self.rel_dir_prefixes.contains(rel_path) {
             return true;
         }
-        if self.complex_path_patterns.is_empty() {
-            return false;
+        if allow_gitignore_prune
+            && (self.gitignore_any_depth_dirs.contains(dir_name)
+                || self.gitignore_rel_dir_prefixes.contains(rel_path))
+        {
+            // Per `xerj autoindex --help`, git-owned ignore rules stop at nested repository
+            // boundaries: do not prune a nested checkout/submodule directory via parent `.gitignore`.
+            if dir_path.is_some_and(|p| p.join(".git").exists()) {
+                return false;
+            }
+            return true;
         }
-        let dir_probe = format!("{rel_lower}/__probe__");
-        self.complex_path_patterns.iter().any(|(lead, pat)| {
-            lead.as_ref().is_none_or(|pref| dir_probe.starts_with(pref))
-                && crate::config::path_matches_glob(&dir_probe, &name_lower, pat)
-        })
+        false
     }
 
     fn is_file_excluded(&self, file_name: &str, rel_path: &str) -> bool {
-        let name_lower = file_name.to_ascii_lowercase();
         for pat in &self.basename_patterns {
-            if simple_wildcard_match_bytes(pat.as_bytes(), name_lower.as_bytes()) {
+            if simple_wildcard_match_bytes(pat.as_bytes(), file_name.as_bytes()) {
                 return true;
             }
         }
         if self.complex_path_patterns.is_empty() {
             return false;
         }
-        let rel_lower = rel_path.to_ascii_lowercase();
         for (lead, pat) in &self.complex_path_patterns {
-            if lead.as_ref().is_none_or(|pref| rel_lower.starts_with(pref))
-                && crate::config::path_matches_glob(&rel_lower, &name_lower, pat)
+            if lead.as_ref().is_none_or(|pref| rel_path.starts_with(pref))
+                && match_multi_segment_glob_cs(rel_path, pat)
             {
                 return true;
             }
@@ -620,27 +785,52 @@ impl WalkExcludeMatcher {
     }
 }
 
+/// Only dot-named hidden directories are unconditionally skipped by `xerj` (independent of
+/// ignore files and `--no-ignore`). Non-hidden directories like `venv/`, `build/`, `Build/`
+/// are never unconditionally skipped here.
 fn is_always_skipped_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | "target"
-            | "node_modules"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".pytest_cache"
-            | ".mypy_cache"
-            | ".ruff_cache"
-            | ".tox"
-            | ".next"
-            | ".nuxt"
-            | ".turbo"
-            | ".cache"
-    ) || name.starts_with(".venv")
+    name.starts_with('.')
 }
 
-/// Zero-allocation byte-level `*` and `?` wildcard matcher on already-lowercased strings.
+/// Case-sensitive segment-aware glob matcher supporting `*`, `?`, and `**` (0..N segments).
+fn match_multi_segment_glob_cs(rel_path: &str, pattern: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let txt_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    let m = pat_segs.len();
+    let mut prev = vec![false; m + 1];
+    let mut curr = vec![false; m + 1];
+    if let Some(c0) = prev.first_mut() {
+        *c0 = true;
+    }
+    for i in 1..=m {
+        if pat_segs.get(i - 1) == Some(&"**") {
+            let p = prev.get(i - 1).copied().unwrap_or(false);
+            if let Some(cell) = prev.get_mut(i) {
+                *cell = p;
+            }
+        }
+    }
+    for t_seg in txt_segs {
+        curr.fill(false);
+        for i in 1..=m {
+            let matched = if pat_segs.get(i - 1) == Some(&"**") {
+                prev.get(i).copied().unwrap_or(false) || curr.get(i - 1).copied().unwrap_or(false)
+            } else if let Some(p_seg) = pat_segs.get(i - 1) {
+                prev.get(i - 1).copied().unwrap_or(false)
+                    && simple_wildcard_match_bytes(p_seg.as_bytes(), t_seg.as_bytes())
+            } else {
+                false
+            };
+            if let Some(cell) = curr.get_mut(i) {
+                *cell = matched;
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev.get(m).copied().unwrap_or(false)
+}
+
+/// Zero-allocation byte-level `*` and `?` wildcard matcher (case-sensitive).
 fn simple_wildcard_match_bytes(pat: &[u8], text: &[u8]) -> bool {
     let mut pat_idx = 0usize;
     let mut txt_idx = 0usize;
@@ -675,200 +865,165 @@ fn simple_wildcard_match_bytes(pat: &[u8], text: &[u8]) -> bool {
     pat_idx == pat.len()
 }
 
-fn is_git_indexable_text_or_doc(file_name: &str) -> bool {
-    let Some((_, ext)) = file_name.rsplit_once('.') else {
-        let lower = file_name.to_ascii_lowercase();
-        return matches!(
-            lower.as_str(),
-            "readme"
-                | "license"
-                | "copying"
-                | "makefile"
-                | "dockerfile"
-                | "justfile"
-                | "procfile"
-                | "gemfile"
-                | "rakefile"
-        );
-    };
-    let ext_lower = ext.to_ascii_lowercase();
-    matches!(
-        ext_lower.as_str(),
-        "md" | "markdown"
-            | "mdx"
-            | "pdf"
-            | "docx"
-            | "pptx"
-            | "xlsx"
-            | "epub"
-            | "txt"
-            | "html"
-            | "htm"
-            | "rst"
-            | "adoc"
-            | "org"
-            | "tex"
-            | "csv"
-            | "tsv"
-            | "json"
-            | "jsonl"
-            | "xml"
-            | "py"
-            | "ts"
-            | "tsx"
-            | "js"
-            | "jsx"
-            | "mjs"
-            | "cjs"
-            | "rs"
-            | "go"
-            | "sh"
-            | "bash"
-            | "zsh"
-            | "swift"
-            | "java"
-            | "kt"
-            | "kts"
-            | "c"
-            | "cc"
-            | "cpp"
-            | "cxx"
-            | "h"
-            | "hpp"
-            | "rb"
-            | "php"
-            | "cs"
-            | "scala"
-            | "lua"
-            | "zig"
-            | "sol"
-            | "sql"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "plist"
-            | "css"
-            | "scss"
-            | "proto"
-            | "graphql"
-            | "gql"
-            | "vue"
-            | "svelte"
-    )
-}
-
 #[derive(Default)]
 struct TreeStats {
     file_count: u64,
     total_bytes: u64,
     max_mtime_ns: u128,
+    max_ctime_ns: u128,
+    max_epoch_ts_ns: u128,
     entries_xor: u64,
     entries_sum: u64,
 }
 
 impl TreeStats {
-    fn record_file(&mut self, rel_path: &str, len: u64, mtime_ns: u128) {
+    fn record_file(&mut self, rel_path: &str, meta: &fs::Metadata) {
+        let len = meta.len();
+        let mtime_ns = metadata_mtime_ns(meta);
+        let ctime_ns = metadata_ctime_ns(meta);
+        let ino = metadata_ino(meta);
+        let latest_epoch_ns = metadata_latest_epoch_ns(meta);
+
         self.file_count = self.file_count.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(len);
         if mtime_ns > self.max_mtime_ns {
             self.max_mtime_ns = mtime_ns;
         }
+        if ctime_ns > self.max_ctime_ns {
+            self.max_ctime_ns = ctime_ns;
+        }
+        if latest_epoch_ns > self.max_epoch_ts_ns {
+            self.max_epoch_ts_ns = latest_epoch_ns;
+        }
         let mut h = FingerprintHasher::new();
+        h.update_str("f");
         h.update_str(rel_path);
         h.update_u64(len);
         h.update_u128(mtime_ns);
+        h.update_u128(ctime_ns);
+        h.update_u64(ino);
+        let d = mix64(h.lo ^ h.hi);
+        self.entries_xor ^= d;
+        self.entries_sum = self.entries_sum.wrapping_add(d);
+    }
+
+    fn record_ignore_file(&mut self, rel_path: &str, path: &Path, meta: &fs::Metadata) {
+        let len = meta.len();
+        let mtime_ns = metadata_mtime_ns(meta);
+        let ctime_ns = metadata_ctime_ns(meta);
+        let ino = metadata_ino(meta);
+        let latest_epoch_ns = metadata_latest_epoch_ns(meta);
+        if latest_epoch_ns > self.max_epoch_ts_ns {
+            self.max_epoch_ts_ns = latest_epoch_ns;
+        }
+        let mut h = FingerprintHasher::new();
+        h.update_str("ign");
+        h.update_str(rel_path);
+        h.update_u64(len);
+        h.update_u128(mtime_ns);
+        h.update_u128(ctime_ns);
+        h.update_u64(ino);
+        if meta.is_file() && len <= 65_536 {
+            if let Ok(bytes) = fs::read(path) {
+                h.update_bytes(&bytes);
+            }
+        }
         let d = mix64(h.lo ^ h.hi);
         self.entries_xor ^= d;
         self.entries_sum = self.entries_sum.wrapping_add(d);
     }
 }
 
-/// Walk working tree recording commutative file metadata stats.
+/// Walk working tree recording commutative file metadata stats for all non-hidden files.
 ///
-/// - When `abort_on_exceed` is `true` (non-Git directories), exceeding `max_files` returns `None`
-///   so `sync_sources` safely falls back to `xerj autoindex`.
-/// - When `abort_on_exceed` is `false` (Git working trees, already anchored by `.git/HEAD` +
-///   `.git/index` + top/1-level dir mtimes), traversal stops deterministically at `max_files`.
+/// Fails closed (returns `None` so `sync_sources` falls back to real `xerj autoindex`)
+/// whenever the file budget is exceeded or directory/file metadata cannot be read cleanly.
 fn walk_tree_stats(
     root: &Path,
     matcher: &WalkExcludeMatcher,
-    only_text_or_doc: bool,
     max_files: usize,
-    abort_on_exceed: bool,
 ) -> Option<TreeStats> {
     let mut stats = TreeStats::default();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    let mut stack: Vec<(PathBuf, String, bool, bool)> =
+        vec![(root.to_path_buf(), String::new(), true, true)];
 
-    while let Some((dir_path, rel_prefix)) = stack.pop() {
+    while let Some((dir_path, rel_prefix, allow_gi, allow_nm)) = stack.pop() {
         let entries = fs::read_dir(&dir_path).ok()?;
-        let mut subdirs: Vec<(String, PathBuf, String)> = Vec::new();
-        let mut files: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut raw_entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+        let mut dir_allow_gi = allow_gi;
+        let mut dir_allow_nm = allow_nm;
 
         for ent_res in entries {
-            let Ok(ent) = ent_res else {
-                continue;
-            };
+            let ent = ent_res.ok()?;
             let os_name = ent.file_name();
-            let Some(name_str) = os_name.to_str() else {
-                continue;
-            };
-            let Ok(ft) = ent.file_type() else {
-                continue;
-            };
+            let name_str = os_name.to_str()?;
+            let ft = ent.file_type().ok()?;
             if ft.is_symlink() {
                 continue;
             }
+            if !rel_prefix.is_empty() && ft.is_file() {
+                if name_str == ".gitignore" {
+                    dir_allow_gi = false;
+                } else if name_str == ".xerjignore" {
+                    dir_allow_gi = false;
+                    dir_allow_nm = false;
+                }
+            }
+            raw_entries.push((name_str.to_string(), ent.path(), ft));
+        }
+
+        let mut subdirs: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut files: Vec<(String, PathBuf, String)> = Vec::new();
+
+        for (name_str, path, ft) in raw_entries {
             let rel = if rel_prefix.is_empty() {
-                name_str.to_string()
+                name_str.clone()
             } else {
                 format!("{rel_prefix}/{name_str}")
             };
             if ft.is_dir() {
-                if !matcher.is_dir_excluded(name_str, &rel) {
-                    subdirs.push((name_str.to_string(), ent.path(), rel));
+                if !matcher.is_dir_excluded(
+                    &name_str,
+                    &rel,
+                    Some(&path),
+                    dir_allow_gi,
+                    dir_allow_nm,
+                ) {
+                    subdirs.push((name_str, path, rel));
                 }
             } else if ft.is_file() {
-                if only_text_or_doc && !is_git_indexable_text_or_doc(name_str) {
+                if name_str.starts_with('.') {
+                    if !rel_prefix.is_empty()
+                        && (name_str == ".gitignore" || name_str == ".xerjignore")
+                    {
+                        let meta = fs::symlink_metadata(&path).ok()?;
+                        stats.record_ignore_file(&rel, &path, &meta);
+                    }
                     continue;
                 }
-                if !matcher.is_file_excluded(name_str, &rel) {
-                    files.push((name_str.to_string(), ent.path(), rel));
+                if !matcher.is_file_excluded(&name_str, &rel) {
+                    files.push((name_str, path, rel));
                 }
             }
         }
 
         let current_count = stats.file_count as usize;
         if current_count.saturating_add(files.len()) > max_files {
-            if abort_on_exceed {
-                return None;
-            }
-            // Sort only at the budget boundary so capped Git walks remain 100% deterministic.
-            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            return None;
         }
 
         for (_, fpath, rel) in files {
             if (stats.file_count as usize) >= max_files {
-                if abort_on_exceed {
-                    return None;
-                }
-                return Some(stats);
-            }
-            if let Ok(meta) = fs::symlink_metadata(&fpath) {
-                stats.record_file(&rel, meta.len(), metadata_mtime_ns(&meta));
-            }
-        }
-
-        if (stats.file_count as usize) >= max_files {
-            if abort_on_exceed {
                 return None;
             }
-            return Some(stats);
+            let meta = fs::symlink_metadata(&fpath).ok()?;
+            stats.record_file(&rel, &meta);
         }
 
         // Push in reverse sorted order so stack pops subdirectories in ascending lexical order.
         subdirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         for (_, dpath, rel) in subdirs {
-            stack.push((dpath, rel));
+            stack.push((dpath, rel, dir_allow_gi, dir_allow_nm));
         }
     }
 
@@ -936,13 +1091,21 @@ fn is_safe_relative_ref(ref_rel: &str) -> bool {
         })
 }
 
-fn hash_optional_small_file(hasher: &mut FingerprintHasher, tag: &str, path: &Path) {
+fn hash_optional_small_file(
+    hasher: &mut FingerprintHasher,
+    tag: &str,
+    path: &Path,
+    max_epoch_ts_ns: &mut u128,
+) {
     hasher.update_str(tag);
     if let Ok(meta) = fs::symlink_metadata(path) {
         hasher.update_u64(1);
         hasher.update_u64(meta.len());
         hasher.update_u128(metadata_mtime_ns(&meta));
-        if meta.is_file() && meta.len() <= 4096 {
+        hasher.update_u128(metadata_ctime_ns(&meta));
+        hasher.update_u64(metadata_ino(&meta));
+        *max_epoch_ts_ns = (*max_epoch_ts_ns).max(metadata_latest_epoch_ns(&meta));
+        if meta.is_file() && meta.len() <= 65_536 {
             if let Ok(bytes) = fs::read(path) {
                 hasher.update_bytes(&bytes);
             }
@@ -952,27 +1115,53 @@ fn hash_optional_small_file(hasher: &mut FingerprintHasher, tag: &str, path: &Pa
     }
 }
 
-fn hash_optional_stat(hasher: &mut FingerprintHasher, tag: &str, path: &Path) {
+fn hash_optional_stat(
+    hasher: &mut FingerprintHasher,
+    tag: &str,
+    path: &Path,
+    max_epoch_ts_ns: &mut u128,
+) {
     hasher.update_str(tag);
     if let Ok(meta) = fs::symlink_metadata(path) {
         hasher.update_u64(1);
         hasher.update_u64(meta.len());
         hasher.update_u128(metadata_mtime_ns(&meta));
+        hasher.update_u128(metadata_ctime_ns(&meta));
+        hasher.update_u64(metadata_ino(&meta));
+        *max_epoch_ts_ns = (*max_epoch_ts_ns).max(metadata_latest_epoch_ns(&meta));
     } else {
         hasher.update_u64(0);
     }
 }
 
-/// Compute a fast deterministic pure-Rust source fingerprint (zero subprocesses).
-/// Returns `None` if directory state cannot be read or exceeds non-Git safety bounds.
+#[cfg(test)]
 fn compute_source_fingerprint(
     engine_url: &str,
     src: &SourceConfig,
     canonical_path: &Path,
     effective_excludes: &[String],
-) -> Option<String> {
+) -> Option<SourceFingerprint> {
+    compute_source_fingerprint_at(
+        engine_url,
+        src,
+        canonical_path,
+        effective_excludes,
+        SystemTime::now(),
+    )
+}
+
+/// Compute a fast deterministic pure-Rust source fingerprint (zero subprocesses).
+/// Returns `None` if directory state cannot be read or exceeds walk safety bounds.
+fn compute_source_fingerprint_at(
+    engine_url: &str,
+    src: &SourceConfig,
+    canonical_path: &Path,
+    effective_excludes: &[String],
+    now: SystemTime,
+) -> Option<SourceFingerprint> {
     let mut hasher = FingerprintHasher::new();
-    hasher.update_str("kbwall-sync-fp-v1");
+    let mut max_epoch_ts_ns = 0u128;
+    hasher.update_str("kbwall-sync-fp-v2");
     hasher.update_str(engine_url);
     hasher.update_bytes(canonical_path.as_os_str().as_encoded_bytes());
     hasher.update_str(&src.prefix);
@@ -988,38 +1177,64 @@ fn compute_source_fingerprint(
 
     if let Some((git_dir, common_dir, head_bytes)) = resolve_git_dir(canonical_path) {
         hasher.update_str("mode:git");
-        matcher.absorb_root_gitignore(canonical_path, &mut hasher);
+        matcher.absorb_root_ignore_files(canonical_path, &mut hasher, &mut max_epoch_ts_ns, true);
+        hash_optional_small_file(
+            &mut hasher,
+            "git-info-exclude",
+            &git_dir.join("info/exclude"),
+            &mut max_epoch_ts_ns,
+        );
         hasher.update_bytes(&head_bytes);
 
         if let Ok(head_str) = std::str::from_utf8(&head_bytes) {
             if let Some(ref_part) = head_str.trim().strip_prefix("ref:") {
                 let ref_rel = ref_part.trim();
                 if is_safe_relative_ref(ref_rel) {
-                    hash_optional_small_file(&mut hasher, "git-ref-local", &git_dir.join(ref_rel));
+                    hash_optional_small_file(
+                        &mut hasher,
+                        "git-ref-local",
+                        &git_dir.join(ref_rel),
+                        &mut max_epoch_ts_ns,
+                    );
                     if common_dir != git_dir {
                         hash_optional_small_file(
                             &mut hasher,
                             "git-ref-common",
                             &common_dir.join(ref_rel),
+                            &mut max_epoch_ts_ns,
                         );
                     }
                 }
             }
         }
 
-        hash_optional_stat(&mut hasher, "packed-refs", &git_dir.join("packed-refs"));
+        hash_optional_stat(
+            &mut hasher,
+            "packed-refs",
+            &git_dir.join("packed-refs"),
+            &mut max_epoch_ts_ns,
+        );
         if common_dir != git_dir {
             hash_optional_stat(
                 &mut hasher,
                 "common-packed-refs",
                 &common_dir.join("packed-refs"),
+                &mut max_epoch_ts_ns,
             );
         }
-        hash_optional_stat(&mut hasher, "git-index", &git_dir.join("index"));
+        hash_optional_stat(
+            &mut hasher,
+            "git-index",
+            &git_dir.join("index"),
+            &mut max_epoch_ts_ns,
+        );
 
-        // Top-level & 1-level directory mtime_ns check.
+        // Top-level & 1-level directory metadata check.
         let root_meta = fs::symlink_metadata(canonical_path).ok()?;
         hasher.update_u128(metadata_mtime_ns(&root_meta));
+        hasher.update_u128(metadata_ctime_ns(&root_meta));
+        hasher.update_u64(metadata_ino(&root_meta));
+        max_epoch_ts_ns = max_epoch_ts_ns.max(metadata_latest_epoch_ns(&root_meta));
         let mut dir_xor = 0u64;
         let mut dir_sum = 0u64;
         let mut dir_count = 0u64;
@@ -1030,12 +1245,15 @@ fn compute_source_fingerprint(
                     continue;
                 };
                 if ent.file_type().is_ok_and(|ft| ft.is_dir())
-                    && !matcher.is_dir_excluded(name_str, name_str)
+                    && !matcher.is_dir_excluded(name_str, name_str, Some(&ent.path()), true, true)
                 {
                     if let Ok(dmeta) = ent.metadata() {
                         let mut dh = FingerprintHasher::new();
                         dh.update_str(name_str);
                         dh.update_u128(metadata_mtime_ns(&dmeta));
+                        dh.update_u128(metadata_ctime_ns(&dmeta));
+                        dh.update_u64(metadata_ino(&dmeta));
+                        max_epoch_ts_ns = max_epoch_ts_ns.max(metadata_latest_epoch_ns(&dmeta));
                         let v = mix64(dh.lo ^ dh.hi);
                         dir_xor ^= v;
                         dir_sum = dir_sum.wrapping_add(v);
@@ -1048,31 +1266,41 @@ fn compute_source_fingerprint(
         hasher.update_u64(dir_xor);
         hasher.update_u64(dir_sum);
 
-        let tree = walk_tree_stats(canonical_path, &matcher, true, GIT_WALK_FILE_BUDGET, false)?;
+        let tree = walk_tree_stats(canonical_path, &matcher, GIT_WALK_FILE_BUDGET)?;
+        max_epoch_ts_ns = max_epoch_ts_ns.max(tree.max_epoch_ts_ns);
         hasher.update_u64(tree.file_count);
         hasher.update_u64(tree.total_bytes);
         hasher.update_u128(tree.max_mtime_ns);
+        hasher.update_u128(tree.max_ctime_ns);
         hasher.update_u64(tree.entries_xor);
         hasher.update_u64(tree.entries_sum);
     } else {
         hasher.update_str("mode:dir");
+        matcher.absorb_root_ignore_files(canonical_path, &mut hasher, &mut max_epoch_ts_ns, false);
         let root_meta = fs::symlink_metadata(canonical_path).ok()?;
         hasher.update_u128(metadata_mtime_ns(&root_meta));
-        let tree = walk_tree_stats(
-            canonical_path,
-            &matcher,
-            false,
-            NON_GIT_WALK_FILE_BUDGET,
-            true,
-        )?;
+        hasher.update_u128(metadata_ctime_ns(&root_meta));
+        hasher.update_u64(metadata_ino(&root_meta));
+        max_epoch_ts_ns = max_epoch_ts_ns.max(metadata_latest_epoch_ns(&root_meta));
+        let tree = walk_tree_stats(canonical_path, &matcher, NON_GIT_WALK_FILE_BUDGET)?;
+        max_epoch_ts_ns = max_epoch_ts_ns.max(tree.max_epoch_ts_ns);
         hasher.update_u64(tree.file_count);
         hasher.update_u64(tree.total_bytes);
         hasher.update_u128(tree.max_mtime_ns);
+        hasher.update_u128(tree.max_ctime_ns);
         hasher.update_u64(tree.entries_xor);
         hasher.update_u64(tree.entries_sum);
     }
 
-    Some(hasher.finish_hex())
+    let now_ns = system_time_ns(now);
+    let racy = max_epoch_ts_ns > 0
+        && (max_epoch_ts_ns > now_ns
+            || now_ns.saturating_sub(max_epoch_ts_ns) < RACY_FINGERPRINT_WINDOW_NS);
+
+    Some(SourceFingerprint {
+        hex: hasher.finish_hex(),
+        racy,
+    })
 }
 
 fn default_fingerprint_cache_path() -> PathBuf {
@@ -1126,13 +1354,24 @@ fn load_fingerprint_map(path: &Path) -> BTreeMap<String, String> {
     BTreeMap::new()
 }
 
-fn save_fingerprint_updates_atomic(path: &Path, updates: &[(String, String)]) {
-    if updates.is_empty() {
+fn update_fingerprint_cache_atomic(path: &Path, removals: &[String], upserts: &[(String, String)]) {
+    if removals.is_empty() && upserts.is_empty() {
         return;
     }
     let mut map = load_fingerprint_map(path);
-    for (k, v) in updates {
-        map.insert(k.clone(), v.clone());
+    let mut changed = false;
+    for key in removals {
+        if map.remove(key).is_some() {
+            changed = true;
+        }
+    }
+    for (k, v) in upserts {
+        if map.insert(k.clone(), v.clone()).as_deref() != Some(v.as_str()) {
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
     }
     let payload = json!({
         "version": 1,
@@ -1302,7 +1541,7 @@ fn execute_autoindex_for_source(
         return timeout_json();
     }
 
-    let mut done = parse_xerj_done(&outcome.stdout);
+    let mut done = parse_xerj_done_from_streams(&outcome.stderr, &outcome.stdout);
     if outcome.code == 3 && done.get("reason").map(String::as_str) == Some("stale-resume-plan") {
         match run_once(true) {
             Ok(o2) => {
@@ -1310,7 +1549,7 @@ fn execute_autoindex_for_source(
                 if outcome.timed_out {
                     return timeout_json();
                 }
-                done = parse_xerj_done(&outcome.stdout);
+                done = parse_xerj_done_from_streams(&outcome.stderr, &outcome.stdout);
             }
             Err(e) => {
                 return json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e });
@@ -1318,8 +1557,11 @@ fn execute_autoindex_for_source(
         }
     }
 
-    let ok = outcome.code == 0
-        || (outcome.code == 3 && done.get("ok").map(String::as_str) != Some("false"));
+    let ok = match outcome.code {
+        0 => done.get("ok").map(String::as_str) != Some("false"),
+        3 => is_benign_exit3_done(&done),
+        _ => false,
+    };
     let err_tail = if ok {
         String::new()
     } else {
@@ -1328,13 +1570,20 @@ fn execute_autoindex_for_source(
         } else {
             outcome.stderr.trim()
         };
-        raw.chars()
-            .rev()
-            .take(400)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect()
+        if raw.is_empty() {
+            format!(
+                "xerj autoindex exited with code {} without a benign xerj-done summary",
+                outcome.code
+            )
+        } else {
+            raw.chars()
+                .rev()
+                .take(400)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect()
+        }
     };
 
     json!({
@@ -1385,9 +1634,19 @@ pub(crate) fn sync_sources(
     sync_sources_with_cache(cfg, client, selected, opts, &cache_path)
 }
 
+struct DirtySource<'a> {
+    orig_idx: usize,
+    src: &'a SourceConfig,
+    canon: PathBuf,
+    excludes: Vec<String>,
+    cache_key: String,
+    pre_fp: Option<SourceFingerprint>,
+}
+
 struct SyncWorkerOutcome {
     orig_idx: usize,
     value: Value,
+    cache_key: String,
     fp_update: Option<(String, String)>,
 }
 
@@ -1397,6 +1656,17 @@ fn sync_sources_with_cache<'a>(
     selected: &[&'a SourceConfig],
     opts: &SyncOptions,
     cache_path: &Path,
+) -> Vec<Value> {
+    sync_sources_with_cache_at(cfg, client, selected, opts, cache_path, SystemTime::now())
+}
+
+fn sync_sources_with_cache_at<'a>(
+    cfg: &'a KbConfig,
+    client: &ReadOnlyHttpClient,
+    selected: &[&'a SourceConfig],
+    opts: &SyncOptions,
+    cache_path: &Path,
+    now: SystemTime,
 ) -> Vec<Value> {
     if selected.is_empty() {
         return Vec::new();
@@ -1464,15 +1734,16 @@ fn sync_sources_with_cache<'a>(
     }
 
     let engine_url = client.url();
-    let mut dirty: Vec<(usize, &'a SourceConfig, PathBuf, Vec<String>)> =
-        Vec::with_capacity(valid.len());
 
-    if can_fast_skip {
-        let saved_map = load_fingerprint_map(cache_path);
-        let live_sources = fetch_sources_with_existing_indices(cfg, client);
-
+    // Always snapshot pre-run fingerprints BEFORE spawning `xerj` (for both fast-skip and
+    // `--force` / `--recreate` runs) to eliminate TOCTOU races where edits saved while `xerj`
+    // is indexing would otherwise be cached as indexed.
+    let pre_fps: Vec<Option<SourceFingerprint>> = if opts.dry_run {
+        vec![None; valid.len()]
+    } else {
         let fp_workers = worker_limit.min(valid.len());
-        let computed_fps: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; valid.len()]);
+        let computed_fps: Mutex<Vec<Option<SourceFingerprint>>> =
+            Mutex::new(vec![None; valid.len()]);
         let cursor = AtomicUsize::new(0);
 
         thread::scope(|s| {
@@ -1482,7 +1753,7 @@ fn sync_sources_with_cache<'a>(
                     let Some((_, src, canon, excludes)) = valid.get(pos) else {
                         break;
                     };
-                    let fp = compute_source_fingerprint(engine_url, src, canon, excludes);
+                    let fp = compute_source_fingerprint_at(engine_url, src, canon, excludes, now);
                     if let Ok(mut guard) = computed_fps.lock() {
                         if let Some(slot) = guard.get_mut(pos) {
                             *slot = fp;
@@ -1491,12 +1762,20 @@ fn sync_sources_with_cache<'a>(
                 });
             }
         });
+        computed_fps.into_inner().unwrap_or_default()
+    };
 
-        let fps = computed_fps.into_inner().unwrap_or_default();
+    let mut dirty: Vec<DirtySource<'a>> = Vec::with_capacity(valid.len());
+    if can_fast_skip {
+        let saved_map = load_fingerprint_map(cache_path);
+        let live_sources = fetch_sources_with_existing_indices(cfg, client);
+
         for (pos, (idx, src, canon, excludes)) in valid.into_iter().enumerate() {
-            let cur_fp = fps.get(pos).and_then(Option::as_ref);
+            let pre_fp = pre_fps.get(pos).and_then(Clone::clone);
             let cache_key = fingerprint_cache_key(engine_url, src, &canon);
-            let matches_saved = cur_fp.is_some_and(|fp| saved_map.get(&cache_key) == Some(fp));
+            let matches_saved = pre_fp
+                .as_ref()
+                .is_some_and(|fp| !fp.racy && saved_map.get(&cache_key) == Some(&fp.hex));
             let has_live_index = live_sources.contains(src.key.as_str());
 
             if matches_saved && has_live_index {
@@ -1514,11 +1793,29 @@ fn sync_sources_with_cache<'a>(
                     }));
                 }
             } else {
-                dirty.push((idx, src, canon, excludes));
+                dirty.push(DirtySource {
+                    orig_idx: idx,
+                    src,
+                    canon,
+                    excludes,
+                    cache_key,
+                    pre_fp,
+                });
             }
         }
     } else {
-        dirty = valid;
+        for (pos, (idx, src, canon, excludes)) in valid.into_iter().enumerate() {
+            let cache_key = fingerprint_cache_key(engine_url, src, &canon);
+            let pre_fp = pre_fps.get(pos).and_then(Clone::clone);
+            dirty.push(DirtySource {
+                orig_idx: idx,
+                src,
+                canon,
+                excludes,
+                cache_key,
+                pre_fp,
+            });
+        }
     }
 
     if dirty.is_empty() {
@@ -1530,10 +1827,10 @@ fn sync_sources_with_cache<'a>(
         None => match find_xerj_binary(cfg) {
             Ok(b) => b,
             Err(e) => {
-                for (idx, src, _, _) in &dirty {
-                    if let Some(slot) = results.get_mut(*idx) {
+                for item in &dirty {
+                    if let Some(slot) = results.get_mut(item.orig_idx) {
                         *slot = Some(
-                            json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e }),
+                            json!({ "ok": false, "target": item.src.key, "prefix": item.src.prefix, "error": e }),
                         );
                     }
                 }
@@ -1541,6 +1838,13 @@ fn sync_sources_with_cache<'a>(
             }
         },
     };
+
+    // Persist cache invalidation BEFORE mutating indices (remove/autoindex) so any failure,
+    // timeout, or crash can never leave a stale fingerprint that skips over a partial index.
+    if !opts.dry_run {
+        let dirty_keys: Vec<String> = dirty.iter().map(|d| d.cache_key.clone()).collect();
+        update_fingerprint_cache_atomic(cache_path, &dirty_keys, &[]);
+    }
 
     let sync_workers = worker_limit.min(dirty.len());
     let dirty_outcomes: Mutex<Vec<Option<SyncWorkerOutcome>>> =
@@ -1555,30 +1859,33 @@ fn sync_sources_with_cache<'a>(
             let cursor_ref = &sync_cursor;
             s.spawn(move || loop {
                 let pos = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                let Some((orig_idx, src, canon, excludes)) = dirty_ref.get(pos) else {
+                let Some(item) = dirty_ref.get(pos) else {
                     break;
                 };
                 let value = execute_autoindex_for_source(
                     binary_ref,
                     engine_url,
-                    src,
-                    canon,
-                    excludes,
+                    item.src,
+                    &item.canon,
+                    &item.excludes,
                     opts.dry_run,
                     opts.recreate,
                 );
                 let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
                 let fp_update = if ok && !opts.dry_run {
-                    compute_source_fingerprint(engine_url, src, canon, excludes)
-                        .map(|fp| (fingerprint_cache_key(engine_url, src, canon), fp))
+                    item.pre_fp
+                        .as_ref()
+                        .filter(|fp| !fp.racy)
+                        .map(|fp| (item.cache_key.clone(), fp.hex.clone()))
                 } else {
                     None
                 };
                 if let Ok(mut guard) = outcomes_ref.lock() {
                     if let Some(slot) = guard.get_mut(pos) {
                         *slot = Some(SyncWorkerOutcome {
-                            orig_idx: *orig_idx,
+                            orig_idx: item.orig_idx,
                             value,
+                            cache_key: item.cache_key.clone(),
                             fp_update,
                         });
                     }
@@ -1588,6 +1895,7 @@ fn sync_sources_with_cache<'a>(
     });
 
     let mut fp_updates: Vec<(String, String)> = Vec::new();
+    let mut fp_removals: Vec<String> = Vec::new();
     for item in dirty_outcomes
         .into_inner()
         .unwrap_or_default()
@@ -1599,11 +1907,13 @@ fn sync_sources_with_cache<'a>(
         }
         if let Some(kv) = item.fp_update {
             fp_updates.push(kv);
+        } else if !opts.dry_run {
+            fp_removals.push(item.cache_key);
         }
     }
 
-    if !opts.dry_run && !fp_updates.is_empty() {
-        save_fingerprint_updates_atomic(cache_path, &fp_updates);
+    if !opts.dry_run && (!fp_updates.is_empty() || !fp_removals.is_empty()) {
+        update_fingerprint_cache_atomic(cache_path, &fp_removals, &fp_updates);
     }
 
     results.into_iter().flatten().collect()
@@ -2394,6 +2704,17 @@ plan = "code-and-docs"
                 );
                 let args = cmd_args_vec(&cmd);
                 assert!(
+                    !args.iter().any(|a| a == "--quiet"),
+                    "autoindex must not pass --quiet (silences xerj-done), got: {args:?}"
+                );
+                assert!(
+                    args.windows(2).any(|w| {
+                        w.first().map(String::as_str) == Some("--progress")
+                            && w.get(1).map(String::as_str) == Some("plain")
+                    }),
+                    "autoindex must pass --progress plain so xerj-done is emitted on stderr, got: {args:?}"
+                );
+                assert!(
                     has_code_analyzer_code(&args),
                     "code-bearing source '{key}' (dry_run={dry_run}, fresh={fresh}) must pass --code-analyzer code, got: {args:?}"
                 );
@@ -2698,9 +3019,18 @@ group = "general"
         let selected: Vec<&SourceConfig> = cfg.sources.iter().collect();
         let cache_path = base.join("cache/sync_fingerprints.json");
         let default_opts = SyncOptions::default();
+        let settled_now = SystemTime::now() + Duration::from_secs(5);
 
-        // Run 1 (cold cache): spawns fake-xerj twice in parallel, performs ONLY 1 health check, preserves deterministic order.
-        let r1 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        // Run 1 (cold cache, settled timestamps outside 2s racy window): spawns fake-xerj twice
+        // in parallel, performs ONLY 1 health check, preserves deterministic order.
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &selected,
+            &default_opts,
+            &cache_path,
+            settled_now,
+        );
         assert_eq!(r1.len(), 2);
         assert_eq!(
             r1.first()
@@ -2726,7 +3056,14 @@ group = "general"
         assert_eq!(invocations_1.lines().count(), 2);
 
         // Run 2 (unchanged + indices exist): ZERO subprocesses spawned, both return `unchanged_fast_skip`.
-        let r2 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        let r2 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &selected,
+            &default_opts,
+            &cache_path,
+            settled_now,
+        );
         assert_eq!(r2.len(), 2);
         for item in &r2 {
             assert_eq!(item.get("ok").and_then(Value::as_bool), Some(true));
@@ -2746,7 +3083,14 @@ group = "general"
         // Run 3 (fail-closed negative control: `docsb-docs` deleted from `:9200` `/_cat/indices`):
         // `repo_a` still fast-skips, while `docs_b` MUST NOT fast-skip and re-runs `xerj autoindex`!
         cat_mode.store(1, Ordering::SeqCst);
-        let r3 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        let r3 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &selected,
+            &default_opts,
+            &cache_path,
+            settled_now,
+        );
         assert_eq!(
             r3.first()
                 .and_then(|v| v.get("skipped"))
@@ -2771,7 +3115,15 @@ group = "general"
             "pub fn hello() { println!(\"v2\"); }\n",
         )
         .expect("modify lib.rs");
-        let r4 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        let settled_after_edit = SystemTime::now() + Duration::from_secs(5);
+        let r4 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &selected,
+            &default_opts,
+            &cache_path,
+            settled_after_edit,
+        );
         assert_ne!(
             r4.first()
                 .and_then(|v| v.get("skipped"))
@@ -3014,7 +3366,7 @@ group = "code"
             "advancing branch ref in worktree commondir must change fingerprint"
         );
 
-        // 2. Non-Git directory exceeding `max_files` when `abort_on_exceed = true` returns `None` (fail-closed fallback).
+        // 2. Exceeding `max_files` always returns `None` (fail-closed fallback to real `xerj`).
         let big_dir = base.join("non_git_big");
         fs::create_dir_all(&big_dir).expect("create big_dir");
         for idx in 0..5 {
@@ -3022,13 +3374,13 @@ group = "code"
         }
         let matcher = WalkExcludeMatcher::new(&[]);
         assert!(
-            walk_tree_stats(&big_dir, &matcher, false, 3, true).is_none(),
-            "non-Git walk exceeding budget must return None to fall back to xerj autoindex"
+            walk_tree_stats(&big_dir, &matcher, 3).is_none(),
+            "walk exceeding budget must return None to fall back to xerj autoindex"
         );
         assert_eq!(
-            walk_tree_stats(&big_dir, &matcher, false, 3, false).map(|s| s.file_count),
-            Some(3),
-            "bounded Git walk must cap deterministically at max_files"
+            walk_tree_stats(&big_dir, &matcher, 5).map(|s| s.file_count),
+            Some(5),
+            "walk within budget must include all files"
         );
 
         drop(fs::remove_dir_all(&base));
@@ -3073,15 +3425,943 @@ group = "general"
 
         let fp1 = compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff)
             .expect("headless .git directory must fall back to mode:dir fingerprint");
-        assert!(fp1.starts_with("v1:"));
+        assert!(fp1.hex.starts_with("v1:"));
 
         fs::write(base.join("index.md"), "# Knowledge Base v2 (updated)\n")
             .expect("update index.md");
         let fp2 = compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff)
             .expect("fp2 after edit");
         assert_ne!(
-            fp1, fp2,
+            fp1.hex, fp2.hex,
             "mode:dir fallback must still detect file edits inside headless-.git folder"
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    fn start_single_mock_engine(index_name: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock engine");
+        let port = listener.local_addr().expect("mock addr").port();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else {
+                    break;
+                };
+                let req = drain_http_request(&mut sock);
+                if req.is_empty() {
+                    continue;
+                }
+                let first = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if first.contains("/_stop") {
+                    break;
+                }
+                let body = if first.contains("/_cat/indices") {
+                    format!(r#"[{{"index":"{index_name}","docs.count":"3"}}]"#)
+                } else {
+                    r#"{"cluster_name":"xerj-mock","status":"green"}"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(sock.write_all(resp.as_bytes()));
+                drop(sock.flush());
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+        (port, handle)
+    }
+
+    #[cfg(unix)]
+    fn stop_single_mock_engine(cfg: &KbConfig, handle: thread::JoinHandle<()>) {
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        drop(client.get_json("/_stop", Duration::from_millis(200)));
+        drop(handle.join());
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = fs::metadata(path).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod script");
+    }
+
+    #[cfg(unix)]
+    fn make_fake_git_repo(root: &Path) {
+        fs::create_dir_all(root.join(".git/refs/heads")).expect("create .git");
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(
+            root.join(".git/refs/heads/main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("write main ref");
+        fs::write(root.join(".git/index"), b"idx").expect("write index");
+    }
+
+    #[cfg(unix)]
+    fn single_source_cfg(port: u16, xerj_bin: &Path, src_dir: &Path) -> KbConfig {
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        KbConfig::parse_toml(
+            &format!(
+                "[engine]\nurl = \"http://127.0.0.1:{port}\"\nxerj_bin = \"{}\"\n\n[[sources]]\nkey = \"s\"\nname = \"S\"\npath = \"{}\"\nprefix = \"src\"\ngroup = \"general\"\n",
+                esc(xerj_bin),
+                esc(src_dir),
+            ),
+            Path::new("single_sync_test.toml"),
+        )
+        .expect("parse single source cfg")
+    }
+
+    #[cfg(unix)]
+    fn is_skipped(val: &Value) -> bool {
+        val.get("skipped").and_then(Value::as_bool) == Some(true)
+    }
+
+    #[cfg(unix)]
+    fn atomic_rewrite(path: &Path, content: &str) {
+        let tmp = path.with_extension("swp_tmp");
+        fs::write(&tmp, content).expect("write tmp");
+        fs::rename(&tmp, path).expect("rename tmp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_git_mode_covers_all_non_hidden_files_and_case_sensitive_gitignore() {
+        let base = env::temp_dir().join(format!("kbwall_p0_git_filter_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let repo = base.join("repo");
+        make_fake_git_repo(&repo);
+        fs::write(repo.join(".gitignore"), "build\n").expect("write .gitignore");
+
+        let files = [
+            "docs/notebooks/analysis.ipynb",
+            "docs/notes/NOTES",
+            "docs/logs/app.log",
+            "docs/r/model.R",
+            "docs/app/main.dart",
+            "docs/conf/settings.ini",
+            "docs/infra/main.tf",
+            "docs/rtf/memo.rtf",
+            "venv/readme.md",
+            "Build/report.md",
+            "docs/md/control.md",
+        ];
+        for rel in files {
+            let p = repo.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
+            }
+            fs::write(&p, "version one\n").expect("write fixture");
+        }
+
+        let xerj = base.join("xerj.sh");
+        write_exec_script(
+            &xerj,
+            "echo 'xerj-done ok=true exit=0 reason=ok' >&2\nexit 0",
+        );
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let cfg = single_source_cfg(port, &xerj, &repo);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let sel: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let cache = base.join("fp.json");
+
+        let settled = || SystemTime::now() + Duration::from_secs(5);
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("r1");
+        assert!(!is_skipped(&r1));
+        let r2 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("r2");
+        assert!(is_skipped(&r2), "unchanged settled tree should fast-skip");
+
+        let mut missed = Vec::new();
+        for (i, rel) in files.iter().enumerate() {
+            atomic_rewrite(&repo.join(rel), &format!("version two content {i}\n"));
+            let r = sync_sources_with_cache_at(
+                &cfg,
+                &client,
+                &sel,
+                &SyncOptions::default(),
+                &cache,
+                settled(),
+            )
+            .into_iter()
+            .next()
+            .expect("run after edit");
+            if is_skipped(&r) {
+                missed.push(*rel);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "all non-hidden files + venv/ + case-variant Build/ must invalidate fingerprint, missed: {missed:?}"
+        );
+
+        // Verify fail-closed when no `.gitignore` excludes `build/` (so `build/` is NOT unconditionally skipped).
+        let repo_no_gi = base.join("repo_no_gi");
+        make_fake_git_repo(&repo_no_gi);
+        fs::create_dir_all(repo_no_gi.join("build")).expect("mkdir build");
+        fs::write(repo_no_gi.join("build/out.txt"), "v1\n").expect("write build/out.txt");
+        let cfg_no_gi = single_source_cfg(port, &xerj, &repo_no_gi);
+        let src_no_gi = cfg_no_gi.sources.first().expect("src_no_gi");
+        let canon_no_gi = fs::canonicalize(&repo_no_gi).expect("canon");
+        let fp_a =
+            compute_source_fingerprint("http://127.0.0.1:9200", src_no_gi, &canon_no_gi, &[])
+                .expect("fp_a");
+        atomic_rewrite(&repo_no_gi.join("build/out.txt"), "v2 changed\n");
+        let fp_b =
+            compute_source_fingerprint("http://127.0.0.1:9200", src_no_gi, &canon_no_gi, &[])
+                .expect("fp_b");
+        assert_ne!(
+            fp_a.hex, fp_b.hex,
+            "build/ must not be skipped unconditionally without an exact case-sensitive .gitignore rule"
+        );
+
+        // Verify fail-closed when `.xerjignore` exists (even `node_modules/` and `.gitignore`d dirs stay fingerprinted).
+        let repo_xi = base.join("repo_xi");
+        make_fake_git_repo(&repo_xi);
+        fs::write(repo_xi.join(".gitignore"), "build\n").expect("gi");
+        fs::write(repo_xi.join(".xerjignore"), "!build/\n!node_modules/\n").expect("xi");
+        fs::create_dir_all(repo_xi.join("node_modules/pkg")).expect("nm");
+        fs::write(repo_xi.join("node_modules/pkg/index.js"), "v1\n").expect("nm file");
+        let cfg_xi = single_source_cfg(port, &xerj, &repo_xi);
+        let src_xi = cfg_xi.sources.first().expect("src_xi");
+        let canon_xi = fs::canonicalize(&repo_xi).expect("canon_xi");
+        let fp_xi1 = compute_source_fingerprint("http://127.0.0.1:9200", src_xi, &canon_xi, &[])
+            .expect("fp_xi1");
+        atomic_rewrite(&repo_xi.join("node_modules/pkg/index.js"), "v2 changed\n");
+        let fp_xi2 = compute_source_fingerprint("http://127.0.0.1:9200", src_xi, &canon_xi, &[])
+            .expect("fp_xi2");
+        assert_ne!(
+            fp_xi1.hex, fp_xi2.hex,
+            ".xerjignore must disable built-in node_modules pruning (fail-closed)"
+        );
+
+        stop_single_mock_engine(&cfg, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_git_mode_budget_overflow_fails_closed_without_caching() {
+        let base = env::temp_dir().join(format!("kbwall_p0_git_budget_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let repo = base.join("repo");
+        make_fake_git_repo(&repo);
+        fs::create_dir_all(repo.join("a")).expect("mkdir a");
+        for i in 0..GIT_WALK_FILE_BUDGET {
+            fs::write(repo.join(format!("a/n{i:05}.md")), "x").expect("write filler");
+        }
+        fs::create_dir_all(repo.join("z/deep")).expect("mkdir z/deep");
+        let late = repo.join("z/deep/late.md");
+        fs::write(&late, "old fact\n").expect("write late");
+
+        let xerj = base.join("xerj.sh");
+        write_exec_script(
+            &xerj,
+            "echo 'xerj-done ok=true exit=0 reason=ok' >&2\nexit 0",
+        );
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let cfg = single_source_cfg(port, &xerj, &repo);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let sel: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let cache = base.join("fp.json");
+
+        let settled = SystemTime::now() + Duration::from_secs(5);
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled,
+        )
+        .into_iter()
+        .next()
+        .expect("r1");
+        assert!(!is_skipped(&r1));
+        assert!(
+            load_fingerprint_map(&cache).is_empty(),
+            "over-budget Git repo must never cache a truncated fingerprint"
+        );
+
+        atomic_rewrite(&late, "completely new and longer fact text\n");
+        let r2 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .into_iter()
+        .next()
+        .expect("r2");
+        assert!(
+            !is_skipped(&r2),
+            "edit past 10k Git budget must fall back to real sync instead of fast-skipping"
+        );
+
+        stop_single_mock_engine(&cfg, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_toctou_edit_during_autoindex_and_force_recreate_uses_pre_run_fingerprint() {
+        let base = env::temp_dir().join(format!("kbwall_p0_toctou_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let src = base.join("docs");
+        fs::create_dir_all(&src).expect("mkdir src");
+        let doc = src.join("doc.md");
+        fs::write(&doc, "v1\n").expect("write v1");
+
+        let marker = base.join("once_flag");
+        let xerj = base.join("xerj.sh");
+        write_exec_script(
+            &xerj,
+            &format!(
+                "case \"$2\" in remove) exit 0;; esac\nif [ ! -f '{m}' ]; then touch '{m}'; printf 'v2 saved while indexing\\n' > '{d}'; fi\necho 'xerj-done ok=true exit=0 reason=ok' >&2\nexit 0",
+                m = marker.display(),
+                d = doc.display()
+            ),
+        );
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let cfg = single_source_cfg(port, &xerj, &src);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let sel: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let cache = base.join("fp.json");
+
+        // 1. Default sync path: edit lands while xerj runs -> pre-run v1 fingerprint is saved,
+        //    so Run 2 sees v2 != v1 and MUST NOT fast-skip.
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .into_iter()
+        .next()
+        .expect("r1");
+        assert!(!is_skipped(&r1));
+        let r2 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .into_iter()
+        .next()
+        .expect("r2");
+        assert!(
+            !is_skipped(&r2),
+            "edit saved during autoindex must NOT be cached as indexed"
+        );
+
+        // 2. `--force` and `--recreate` paths must ALSO snapshot fingerprint BEFORE running xerj.
+        for opts in [
+            SyncOptions {
+                force: true,
+                ..SyncOptions::default()
+            },
+            SyncOptions {
+                recreate: true,
+                ..SyncOptions::default()
+            },
+        ] {
+            drop(fs::remove_file(&marker));
+            fs::write(&doc, "pre_force_v1\n").expect("reset doc");
+            let rf = sync_sources_with_cache_at(
+                &cfg,
+                &client,
+                &sel,
+                &opts,
+                &cache,
+                SystemTime::now() + Duration::from_secs(5),
+            )
+            .into_iter()
+            .next()
+            .expect("rf");
+            assert_eq!(rf.get("ok").and_then(Value::as_bool), Some(true));
+            let r_next = sync_sources_with_cache_at(
+                &cfg,
+                &client,
+                &sel,
+                &SyncOptions::default(),
+                &cache,
+                SystemTime::now() + Duration::from_secs(5),
+            )
+            .into_iter()
+            .next()
+            .expect("r_next");
+            assert!(
+                !is_skipped(&r_next),
+                "edit saved during --force/--recreate must NOT be fast-skipped on next sync"
+            );
+        }
+
+        stop_single_mock_engine(&cfg, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p0_failed_recreate_and_failed_sync_invalidate_stale_fingerprint() {
+        let base = env::temp_dir().join(format!("kbwall_p0_invalidate_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let src = base.join("docs");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("doc.md"), "content\n").expect("write doc");
+
+        let fail_flag = base.join("fail_build");
+        let xerj = base.join("xerj.sh");
+        write_exec_script(
+            &xerj,
+            &format!(
+                "case \"$2\" in remove) exit 0;; esac\nif [ -f '{f}' ]; then echo 'bulk failed midway' >&2; exit 1; fi\necho 'xerj-done ok=true exit=0 reason=ok' >&2\nexit 0",
+                f = fail_flag.display()
+            ),
+        );
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let cfg = single_source_cfg(port, &xerj, &src);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let sel: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let cache = base.join("fp.json");
+        let settled = || SystemTime::now() + Duration::from_secs(5);
+
+        // Seed valid cache entry.
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("r1");
+        assert!(!is_skipped(&r1));
+        assert!(!load_fingerprint_map(&cache).is_empty());
+
+        // Failed `--recreate` must clear the old fingerprint entry immediately.
+        fs::write(&fail_flag, "1").expect("set fail flag");
+        let rec_opts = SyncOptions {
+            recreate: true,
+            ..SyncOptions::default()
+        };
+        let r_rec = sync_sources_with_cache_at(&cfg, &client, &sel, &rec_opts, &cache, settled())
+            .into_iter()
+            .next()
+            .expect("r_rec");
+        assert_eq!(r_rec.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(
+            load_fingerprint_map(&cache).is_empty(),
+            "failed --recreate must invalidate persisted fingerprint entry"
+        );
+
+        // Next plain sync must NOT fast-skip over the partial/removed index.
+        drop(fs::remove_file(&fail_flag));
+        let r_after_rec = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("r_after_rec");
+        assert!(
+            !is_skipped(&r_after_rec),
+            "plain sync after failed --recreate must NOT fast-skip"
+        );
+
+        // Failed `--force` sync must also invalidate the cached fingerprint.
+        fs::write(&fail_flag, "1").expect("set fail flag again");
+        let force_opts = SyncOptions {
+            force: true,
+            ..SyncOptions::default()
+        };
+        let r_force =
+            sync_sources_with_cache_at(&cfg, &client, &sel, &force_opts, &cache, settled())
+                .into_iter()
+                .next()
+                .expect("r_force");
+        assert_eq!(r_force.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(
+            load_fingerprint_map(&cache).is_empty(),
+            "failed --force sync must invalidate persisted fingerprint entry"
+        );
+
+        drop(fs::remove_file(&fail_flag));
+        let r_after_force = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("r_after_force");
+        assert!(!is_skipped(&r_after_force));
+
+        stop_single_mock_engine(&cfg, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p1_progress_plain_stderr_xerj_done_and_strict_exit3_handling() {
+        let base = env::temp_dir().join(format!("kbwall_p1_exit3_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let src = base.join("docs");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("new.md"), "needs a dataset\n").expect("write new.md");
+
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let settled = || SystemTime::now() + Duration::from_secs(5);
+
+        // Case A: bare exit 3 with empty xerj-done -> MUST fail and MUST NOT cache.
+        let xerj_empty = base.join("xerj_empty3.sh");
+        write_exec_script(&xerj_empty, "exit 3");
+        let cfg_a = single_source_cfg(port, &xerj_empty, &src);
+        let client = ReadOnlyHttpClient::new(cfg_a.endpoint.clone());
+        let sel_a: Vec<&SourceConfig> = cfg_a.sources.iter().collect();
+        let cache_a = base.join("fp_a.json");
+        let ra1 = sync_sources_with_cache_at(
+            &cfg_a,
+            &client,
+            &sel_a,
+            &SyncOptions::default(),
+            &cache_a,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("ra1");
+        assert_eq!(ra1.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(load_fingerprint_map(&cache_a).is_empty());
+        let ra2 = sync_sources_with_cache_at(
+            &cfg_a,
+            &client,
+            &sel_a,
+            &SyncOptions::default(),
+            &cache_a,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("ra2");
+        assert!(!is_skipped(&ra2), "unknown exit 3 must never be cached");
+
+        // Case B: stderr exit 3 with `stale-resume-plan` -> triggers `--fresh` retry and succeeds.
+        let args_log = base.join("stale_args.log");
+        let xerj_stale = base.join("xerj_stale.sh");
+        write_exec_script(
+            &xerj_stale,
+            &format!(
+                "echo \"$*\" >> '{log}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--fresh\" ]; then\n    echo 'xerj-done ok=true exit=0 reason=ok' >&2\n    exit 0\n  fi\ndone\necho 'xerj-done ok=false exit=3 reason=stale-resume-plan' >&2\nexit 3",
+                log = args_log.display()
+            ),
+        );
+        let cfg_b = single_source_cfg(port, &xerj_stale, &src);
+        let sel_b: Vec<&SourceConfig> = cfg_b.sources.iter().collect();
+        let cache_b = base.join("fp_b.json");
+        let rb1 = sync_sources_with_cache_at(
+            &cfg_b,
+            &client,
+            &sel_b,
+            &SyncOptions::default(),
+            &cache_b,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rb1");
+        assert_eq!(rb1.get("ok").and_then(Value::as_bool), Some(true));
+        let log_txt = fs::read_to_string(&args_log).expect("read stale log");
+        assert_eq!(log_txt.lines().count(), 2, "must retry once with --fresh");
+        assert!(
+            log_txt
+                .lines()
+                .nth(1)
+                .is_some_and(|l| l.contains("--fresh")),
+            "second invocation must pass --fresh: {log_txt}"
+        );
+        assert!(
+            !log_txt.contains("--quiet") && log_txt.contains("--progress plain"),
+            "invocations must use --progress plain instead of --quiet: {log_txt}"
+        );
+
+        // Case C: stderr exit 3 with benign `completed-with-junk` (`ok=true`) -> succeeds & caches.
+        let xerj_junk = base.join("xerj_junk.sh");
+        write_exec_script(
+            &xerj_junk,
+            "echo 'xerj-done ok=true exit=3 reason=completed-with-junk' >&2\nexit 3",
+        );
+        let cfg_c = single_source_cfg(port, &xerj_junk, &src);
+        let sel_c: Vec<&SourceConfig> = cfg_c.sources.iter().collect();
+        let cache_c = base.join("fp_c.json");
+        let rc1 = sync_sources_with_cache_at(
+            &cfg_c,
+            &client,
+            &sel_c,
+            &SyncOptions::default(),
+            &cache_c,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rc1");
+        assert_eq!(rc1.get("ok").and_then(Value::as_bool), Some(true));
+        let rc2 = sync_sources_with_cache_at(
+            &cfg_c,
+            &client,
+            &sel_c,
+            &SyncOptions::default(),
+            &cache_c,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rc2");
+        assert!(
+            is_skipped(&rc2),
+            "benign completed-with-junk exit 3 should cache"
+        );
+
+        // Case D: stderr exit 3 with non-cacheable `catalog-alias-sweep-failed` -> fails closed & never caches.
+        let xerj_sweep = base.join("xerj_sweep.sh");
+        write_exec_script(
+            &xerj_sweep,
+            "echo 'xerj-done ok=true exit=3 reason=catalog-alias-sweep-failed' >&2\nexit 3",
+        );
+        let cfg_d = single_source_cfg(port, &xerj_sweep, &src);
+        let sel_d: Vec<&SourceConfig> = cfg_d.sources.iter().collect();
+        let cache_d = base.join("fp_d.json");
+        let rd1 = sync_sources_with_cache_at(
+            &cfg_d,
+            &client,
+            &sel_d,
+            &SyncOptions::default(),
+            &cache_d,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rd1");
+        assert_eq!(rd1.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(load_fingerprint_map(&cache_d).is_empty());
+
+        // Case E: `stale-resume-plan` where `--fresh` retry ALSO fails -> fails closed & never caches.
+        let xerj_stale_fail = base.join("xerj_stale_fail.sh");
+        write_exec_script(
+            &xerj_stale_fail,
+            "echo 'xerj-done ok=false exit=3 reason=stale-resume-plan' >&2\nexit 3",
+        );
+        let cfg_e = single_source_cfg(port, &xerj_stale_fail, &src);
+        let sel_e: Vec<&SourceConfig> = cfg_e.sources.iter().collect();
+        let cache_e = base.join("fp_e.json");
+        let re1 = sync_sources_with_cache_at(
+            &cfg_e,
+            &client,
+            &sel_e,
+            &SyncOptions::default(),
+            &cache_e,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("re1");
+        assert_eq!(re1.get("ok").and_then(Value::as_bool), Some(false));
+        assert!(load_fingerprint_map(&cache_e).is_empty());
+
+        // Case F: stdout fallback compatibility for benign `files-removed` (`ok=true`) -> succeeds & caches.
+        let xerj_stdout = base.join("xerj_stdout_removed.sh");
+        write_exec_script(
+            &xerj_stdout,
+            "echo 'xerj-done ok=true exit=3 reason=files-removed'\nexit 3",
+        );
+        let cfg_f = single_source_cfg(port, &xerj_stdout, &src);
+        let sel_f: Vec<&SourceConfig> = cfg_f.sources.iter().collect();
+        let cache_f = base.join("fp_f.json");
+        let rf1 = sync_sources_with_cache_at(
+            &cfg_f,
+            &client,
+            &sel_f,
+            &SyncOptions::default(),
+            &cache_f,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rf1");
+        assert_eq!(rf1.get("ok").and_then(Value::as_bool), Some(true));
+        let rf2 = sync_sources_with_cache_at(
+            &cfg_f,
+            &client,
+            &sel_f,
+            &SyncOptions::default(),
+            &cache_f,
+            settled(),
+        )
+        .into_iter()
+        .next()
+        .expect("rf2");
+        assert!(is_skipped(&rf2), "benign files-removed exit 3 should cache");
+
+        stop_single_mock_engine(&cfg_a, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p2_ctime_ino_detects_same_size_same_mtime_and_racy_window_skips_cache() {
+        let base = env::temp_dir().join(format!("kbwall_p2_ctime_racy_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let src = base.join("docs");
+        fs::create_dir_all(&src).expect("mkdir src");
+        let doc = src.join("doc.md");
+        let fixed_past_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::write(&doc, "AAAA\n").expect("write v1");
+        fs::File::options()
+            .write(true)
+            .open(&doc)
+            .expect("open v1")
+            .set_modified(fixed_past_mtime)
+            .expect("set mtime v1");
+
+        let xerj = base.join("xerj.sh");
+        write_exec_script(
+            &xerj,
+            "echo 'xerj-done ok=true exit=0 reason=ok' >&2\nexit 0",
+        );
+        let (port, handle) = start_single_mock_engine("src-docs");
+        let cfg = single_source_cfg(port, &xerj, &src);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let sel: Vec<&SourceConfig> = cfg.sources.iter().collect();
+
+        // 1. Racy-git rule (real wall-clock `SystemTime::now()`): file was just written (< 2s ago),
+        //    so Run 1 succeeds normally but skips persisting the racy fingerprint, and Run 2 runs again.
+        let racy_cache = base.join("racy_fp.json");
+        let r_racy_1 =
+            sync_sources_with_cache(&cfg, &client, &sel, &SyncOptions::default(), &racy_cache)
+                .into_iter()
+                .next()
+                .expect("r_racy_1");
+        assert_eq!(r_racy_1.get("ok").and_then(Value::as_bool), Some(true));
+        assert!(
+            load_fingerprint_map(&racy_cache).is_empty(),
+            "recent file within 2s racy window must not persist fast-skip cache"
+        );
+        let r_racy_2 =
+            sync_sources_with_cache(&cfg, &client, &sel, &SyncOptions::default(), &racy_cache)
+                .into_iter()
+                .next()
+                .expect("r_racy_2");
+        assert!(!is_skipped(&r_racy_2));
+
+        // 2. Once outside the 2s window, cache persists and unchanged run fast-skips.
+        let cache = base.join("settled_fp.json");
+        let settled_now = SystemTime::now() + Duration::from_secs(5);
+        let r1 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled_now,
+        )
+        .into_iter()
+        .next()
+        .expect("r1");
+        assert!(!is_skipped(&r1));
+        let r2 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            settled_now,
+        )
+        .into_iter()
+        .next()
+        .expect("r2");
+        assert!(is_skipped(&r2), "settled unchanged file should fast-skip");
+
+        // 3. Same-size in-place rewrite restoring identical `mtime`: `ctime_ns` changes and defeats fast-skip!
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&doc, "BBBB\n").expect("write v2");
+        fs::File::options()
+            .write(true)
+            .open(&doc)
+            .expect("open v2")
+            .set_modified(fixed_past_mtime)
+            .expect("set mtime v2");
+        let r3 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .into_iter()
+        .next()
+        .expect("r3");
+        assert!(
+            !is_skipped(&r3),
+            "same-size rewrite with identical mtime must be detected via ctime_ns"
+        );
+
+        // 4. Atomic replacement with identical size + identical `mtime`: new `ino` + `ctime_ns` defeats fast-skip!
+        let tmp_new = src.join("doc.new");
+        fs::write(&tmp_new, "CCCC\n").expect("write v3");
+        fs::File::options()
+            .write(true)
+            .open(&tmp_new)
+            .expect("open v3")
+            .set_modified(fixed_past_mtime)
+            .expect("set mtime v3");
+        fs::rename(&tmp_new, &doc).expect("atomic replace");
+        let r4 = sync_sources_with_cache_at(
+            &cfg,
+            &client,
+            &sel,
+            &SyncOptions::default(),
+            &cache,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .into_iter()
+        .next()
+        .expect("r4");
+        assert!(
+            !is_skipped(&r4),
+            "atomic same-size same-mtime replacement must be detected via ino + ctime_ns"
+        );
+
+        stop_single_mock_engine(&cfg, handle);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn nested_child_exclude_is_root_anchored_matching_xerj() {
+        let matcher = WalkExcludeMatcher::new(&["child/**".to_string()]);
+        assert!(
+            matcher.is_dir_excluded("child", "child", None, true, true),
+            "root child/ must be excluded by child/**"
+        );
+        assert!(
+            !matcher.is_dir_excluded("child", "nested/child", None, true, true),
+            "nested/child/ must NOT be excluded by root-anchored child/**"
+        );
+        assert!(
+            !matcher.is_dir_excluded("Child", "Child", None, true, true),
+            "case-variant Child/ must NOT be excluded by child/**"
+        );
+
+        let base =
+            env::temp_dir().join(format!("kbwall_nested_child_anchor_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let parent = base.join("parent");
+        let root_child = parent.join("child");
+        let deep_child = parent.join("nested/child");
+        fs::create_dir_all(&root_child).expect("mkdir root_child");
+        fs::create_dir_all(&deep_child).expect("mkdir deep_child");
+        fs::write(root_child.join("a.md"), "child vault v1\n").expect("write a.md");
+        fs::write(deep_child.join("b.md"), "nested keep v1\n").expect("write b.md");
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "parent"
+name = "Parent"
+path = "{}"
+prefix = "par"
+group = "general"
+
+[[sources]]
+key = "child"
+name = "Child"
+path = "{}"
+prefix = "chd"
+group = "security"
+default_included = false
+"#,
+                esc(&parent),
+                esc(&root_child),
+            ),
+            Path::new("nested_anchor.toml"),
+        )
+        .expect("parse cfg");
+
+        let parent_src = cfg
+            .sources
+            .iter()
+            .find(|s| s.key == "parent")
+            .expect("parent_src");
+        let eff = collect_effective_sync_excludes(&cfg, parent_src);
+        assert!(
+            eff.contains(&"child/**".to_string()),
+            "expected child/** in {eff:?}"
+        );
+        let canon = fs::canonicalize(&parent).expect("canon");
+
+        let fp1 = compute_source_fingerprint("http://127.0.0.1:9200", parent_src, &canon, &eff)
+            .expect("fp1");
+        // Editing the carved root child vault must NOT change the parent's fingerprint.
+        fs::write(root_child.join("a.md"), "child vault v2 much longer\n").expect("edit a.md");
+        let fp2 = compute_source_fingerprint("http://127.0.0.1:9200", parent_src, &canon, &eff)
+            .expect("fp2");
+        assert_eq!(
+            fp1.hex, fp2.hex,
+            "changes inside root-anchored child/** must not perturb parent fingerprint"
+        );
+
+        // Editing deep `nested/child/b.md` MUST change the parent's fingerprint (matching real xerj).
+        fs::write(deep_child.join("b.md"), "nested keep v2 updated\n").expect("edit b.md");
+        let fp3 = compute_source_fingerprint("http://127.0.0.1:9200", parent_src, &canon, &eff)
+            .expect("fp3");
+        assert_ne!(
+            fp2.hex, fp3.hex,
+            "changes inside nested/child/ must invalidate parent fingerprint"
         );
 
         drop(fs::remove_dir_all(&base));
