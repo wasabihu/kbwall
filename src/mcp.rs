@@ -47,10 +47,16 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search keywords (any language; spaces separate multiple terms)" },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Search keywords (any language; spaces separate multiple terms)"
+                    },
                     "queries": {
                         "type": "array",
-                        "items": { "type": "string" },
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "maxItems": MAX_BATCH_QUERIES,
                         "description": "Optional batch of 1-6 search queries executed concurrently and fused via Reciprocal Rank Fusion (RRF); may be used with or instead of 'query'"
                     },
                     "scope": {
@@ -69,6 +75,8 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     },
                     "limit": {
                         "type": "integer",
+                        "minimum": 1,
+                        "maximum": 15,
                         "description": "Max hits to return (1-15, default 6)"
                     },
                     "mode": {
@@ -78,9 +86,15 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     },
                     "context_lines": {
                         "type": "integer",
+                        "minimum": 0,
+                        "maximum": 25,
                         "description": "Optional surrounding file lines (0-25, default 0) attached per hit via kb_read security confinement while preserving cite: xerj://"
                     }
-                }
+                },
+                "anyOf": [
+                    { "required": ["query"] },
+                    { "required": ["queries"] }
+                ]
             },
             "annotations": {
                 "title": "Search local knowledge bases",
@@ -98,11 +112,14 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                 "properties": {
                     "symbol": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "Symbol identifier (e.g. 'build_autoindex_cmd', 'KbConfig::parse_toml') or short capability phrase"
                     },
                     "symbols": {
                         "type": "array",
-                        "items": { "type": "string" },
+                        "items": { "type": "string", "minLength": 1 },
+                        "minItems": 1,
+                        "maxItems": MAX_BATCH_SYMBOLS,
                         "description": "Optional batch of 1-8 symbol identifiers resolved concurrently; may be used with or instead of 'symbol'"
                     },
                     "kind": {
@@ -124,9 +141,15 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     },
                     "limit": {
                         "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
                         "description": "Max definitions to return after location deduplication (1-20, default 5)"
                     }
-                }
+                },
+                "anyOf": [
+                    { "required": ["symbol"] },
+                    { "required": ["symbols"] }
+                ]
             },
             "annotations": {
                 "title": "Look up symbol definitions in indexed codebases",
@@ -160,9 +183,9 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Absolute file path returned by kb_search" },
-                    "start_line": { "type": "integer", "description": "1-based start line (default: 1)" },
-                    "end_line": { "type": "integer", "description": "1-based inclusive end line (clamped to security.max_read_lines)" }
+                    "path": { "type": "string", "minLength": 1, "description": "Absolute file path returned by kb_search" },
+                    "start_line": { "type": "integer", "minimum": 1, "maximum": 1_000_000, "description": "1-based start line (default: 1)" },
+                    "end_line": { "type": "integer", "minimum": 1, "maximum": 1_000_000, "description": "1-based inclusive end line (clamped to security.max_read_lines)" }
                 },
                 "required": ["path"]
             },
@@ -241,6 +264,35 @@ impl McpRuntimeState {
     }
 }
 
+fn parse_optional_bounded_usize(
+    args: &Value,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<usize>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    let Some(n) = val.as_u64() else {
+        if let Some(neg) = val.as_i64() {
+            return Err(format!(
+                "Parameter '{key}' must be an integer between {min} and {max} (got {neg})"
+            ));
+        }
+        return Err(format!(
+            "Parameter '{key}' must be an integer between {min} and {max}"
+        ));
+    };
+    if n < min || n > max {
+        return Err(format!(
+            "Parameter '{key}' must be an integer between {min} and {max} (got {n})"
+        ));
+    }
+    usize::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("Parameter '{key}' is out of range ({min}..={max})"))
+}
+
 fn collect_batch_strings(
     args: &Value,
     single_key: &str,
@@ -248,18 +300,24 @@ fn collect_batch_strings(
     max_items: usize,
 ) -> Result<Vec<String>, String> {
     let mut items: Vec<String> = Vec::new();
-    if let Some(s) = args
-        .get(single_key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        items.push(s.to_string());
+    if let Some(val) = args.get(single_key) {
+        let s = val
+            .as_str()
+            .ok_or_else(|| format!("Parameter '{single_key}' must be a string"))?
+            .trim();
+        if !s.is_empty() {
+            items.push(s.to_string());
+        }
     }
     if let Some(val) = args.get(batch_key) {
         let arr = val
             .as_array()
             .ok_or_else(|| format!("Parameter '{batch_key}' must be an array of strings"))?;
+        if arr.is_empty() {
+            return Err(format!(
+                "Parameter '{batch_key}' must contain at least 1 non-empty string"
+            ));
+        }
         for entry in arr {
             let s = entry
                 .as_str()
@@ -388,10 +446,19 @@ fn dispatch_tool(
     match name {
         "kb_search" => {
             let queries = collect_batch_strings(args, "query", "queries", MAX_BATCH_QUERIES)?;
-            let scope = args
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or(cfg.default_scope.as_str());
+            let scope = match args.get("scope") {
+                None => cfg.default_scope.as_str(),
+                Some(v) => match v.as_str() {
+                    Some("docs") => "docs",
+                    Some("code") => "code",
+                    Some("all") => "all",
+                    _ => {
+                        return Err(
+                            "Parameter 'scope' must be one of 'docs', 'code', or 'all'".to_string()
+                        );
+                    }
+                },
+            };
             let group = args
                 .get("group")
                 .and_then(Value::as_str)
@@ -402,18 +469,21 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(6, |v| v.clamp(1, 15) as usize);
-            let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("bm25") {
-                "hybrid" => "hybrid",
-                _ => "bm25",
+            let limit = parse_optional_bounded_usize(args, "limit", 1, 15)?.unwrap_or(6);
+            let mode = match args.get("mode") {
+                None => "bm25",
+                Some(v) => match v.as_str() {
+                    Some("bm25") => "bm25",
+                    Some("hybrid") => "hybrid",
+                    _ => {
+                        return Err(
+                            "Parameter 'mode' must be one of 'bm25' or 'hybrid'".to_string()
+                        );
+                    }
+                },
             };
-            let context_lines = args
-                .get("context_lines")
-                .and_then(Value::as_u64)
-                .map_or(0, |v| v.min(25) as usize);
+            let context_lines =
+                parse_optional_bounded_usize(args, "context_lines", 0, 25)?.unwrap_or(0);
             let include_non_default = group.is_some() || target.is_some();
             let first_q = queries.first().map_or("", String::as_str);
 
@@ -458,10 +528,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(5, |v| v.clamp(1, 20) as usize);
+            let limit = parse_optional_bounded_usize(args, "limit", 1, 20)?.unwrap_or(5);
             let include_non_default = group.is_some() || target.is_some();
             let first_sym = symbols.first().map_or("", String::as_str);
 
@@ -493,14 +560,9 @@ fn dispatch_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Missing required parameter 'path'".to_string())?;
-            let start_line = args
-                .get("start_line")
-                .and_then(Value::as_u64)
-                .map_or(1, |v| v.clamp(1, 1_000_000) as usize);
-            let end_line = args
-                .get("end_line")
-                .and_then(Value::as_u64)
-                .map(|v| v.clamp(1, 1_000_000) as usize);
+            let start_line =
+                parse_optional_bounded_usize(args, "start_line", 1, 1_000_000)?.unwrap_or(1);
+            let end_line = parse_optional_bounded_usize(args, "end_line", 1, 1_000_000)?;
             cfg.read_passage(Path::new(path_str), start_line, end_line)
         }
         other => Err(format!("Unknown read-only tool '{other}'")),
@@ -1770,5 +1832,313 @@ prefix = "kb-repo"
 
         srv.join().unwrap();
         drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn p2_6_mcp_validation_rejects_invalid_context_lines_and_matches_tools_schema() {
+        let cfg = sample_cfg(true);
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+
+        // 1) Inspect `tools/list` schema for minItems/maxItems, integer bounds, and anyOf.
+        let list = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &cfg,
+            &client,
+        )
+        .expect("tools/list");
+        let tools = list
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .expect("tools array");
+        let kb_search = tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("kb_search"))
+            .expect("kb_search tool");
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/queries/minItems"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/queries/maxItems"),
+            Some(&json!(MAX_BATCH_QUERIES))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/context_lines/minimum"),
+            Some(&json!(0))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/context_lines/maximum"),
+            Some(&json!(25))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/limit/minimum"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/properties/limit/maximum"),
+            Some(&json!(15))
+        );
+        assert_eq!(
+            kb_search.pointer("/inputSchema/anyOf"),
+            Some(&json!([
+                { "required": ["query"] },
+                { "required": ["queries"] }
+            ]))
+        );
+
+        let kb_def = tools
+            .iter()
+            .find(|t| t.get("name").and_then(Value::as_str) == Some("kb_def"))
+            .expect("kb_def tool");
+        assert_eq!(
+            kb_def.pointer("/inputSchema/properties/symbols/minItems"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            kb_def.pointer("/inputSchema/properties/symbols/maxItems"),
+            Some(&json!(MAX_BATCH_SYMBOLS))
+        );
+        assert_eq!(
+            kb_def.pointer("/inputSchema/properties/limit/minimum"),
+            Some(&json!(1))
+        );
+        assert_eq!(
+            kb_def.pointer("/inputSchema/properties/limit/maximum"),
+            Some(&json!(20))
+        );
+        assert_eq!(
+            kb_def.pointer("/inputSchema/anyOf"),
+            Some(&json!([
+                { "required": ["symbol"] },
+                { "required": ["symbols"] }
+            ]))
+        );
+
+        // 2) Server rejects negative, string, float, null, and out-of-range `context_lines`,
+        // plus invalid `limit`, `queries: []`, `mode`, and `scope`.
+        let invalid_search_args = [
+            json!({"query": "alpha", "context_lines": -3}),
+            json!({"query": "alpha", "context_lines": "5"}),
+            json!({"query": "alpha", "context_lines": 26}),
+            json!({"query": "alpha", "context_lines": 1.5}),
+            json!({"query": "alpha", "context_lines": null}),
+            json!({"query": "alpha", "limit": 0}),
+            json!({"query": "alpha", "limit": 16}),
+            json!({"query": "alpha", "limit": -1}),
+            json!({"query": "alpha", "limit": "6"}),
+            json!({"queries": []}),
+            json!({"query": "alpha", "queries": []}),
+            json!({"query": "alpha", "mode": "vector"}),
+            json!({"query": "alpha", "scope": "everything"}),
+        ];
+        for (idx, bad_args) in invalid_search_args.iter().enumerate() {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "kb_search", "arguments": bad_args }
+                }),
+                &cfg,
+                &client,
+            )
+            .expect("response");
+            assert_eq!(
+                resp.pointer("/result/isError").and_then(Value::as_bool),
+                Some(true),
+                "case {idx} ({bad_args}) must fail validation with isError=true: {resp}"
+            );
+        }
+
+        // `kb_def` invalid limit & empty symbols array also rejected.
+        for bad_args in [
+            json!({"symbol": "foo", "limit": 0}),
+            json!({"symbol": "foo", "limit": 21}),
+            json!({"symbol": "foo", "limit": "5"}),
+            json!({"symbols": []}),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 200,
+                    "method": "tools/call",
+                    "params": { "name": "kb_def", "arguments": bad_args }
+                }),
+                &cfg,
+                &client,
+            )
+            .expect("def response");
+            assert_eq!(
+                resp.pointer("/result/isError").and_then(Value::as_bool),
+                Some(true),
+                "kb_def {bad_args} must fail validation: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn p2_5_mcp_router_detects_sync_disk_cache_invalidation_immediately() {
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        struct CleanupFile(std::path::PathBuf);
+        impl Drop for CleanupFile {
+            fn drop(&mut self) {
+                drop(fs::remove_file(&self.0));
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let has_other = Arc::new(AtomicBool::new(false));
+        let cat_calls = Arc::new(AtomicUsize::new(0));
+        let has_other_srv = Arc::clone(&has_other);
+        let cat_srv = Arc::clone(&cat_calls);
+
+        // Call 1 (cold): GET /_cat/indices (only kb-docs), GET /kb-docs/_mapping, POST /kb-docs,other-*/_search
+        // Call 2 (warm, before invalidation): POST /kb-docs,other-*/_search (NO /_cat/indices!)
+        // sync -> IndexRouter::invalidate_disk_cache(&cfg)
+        // Call 3 (after invalidation): GET /_cat/indices (now kb-docs + other-docs), GET /other-docs/_mapping, POST /kb-docs,other-docs/_search
+        let srv = thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                let head = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let body = if head.starts_with("GET /_cat/indices") {
+                    cat_srv.fetch_add(1, Ordering::SeqCst);
+                    if has_other_srv.load(Ordering::SeqCst) {
+                        r#"[{"index":"kb-docs","uuid":"u-kb","docs.count":"1","docs.deleted":"0"},{"index":"other-docs","uuid":"u-other","docs.count":"1","docs.deleted":"0"}]"#.to_string()
+                    } else {
+                        r#"[{"index":"kb-docs","uuid":"u-kb","docs.count":"1","docs.deleted":"0"}]"#
+                            .to_string()
+                    }
+                } else if head.contains("/_mapping") {
+                    if head.contains("other-docs") {
+                        json!({
+                            "other-docs": { "mappings": { "properties": { "body": { "type": "text" } } } }
+                        })
+                        .to_string()
+                    } else {
+                        json!({
+                            "kb-docs": { "mappings": { "properties": { "body": { "type": "text" } } } }
+                        })
+                        .to_string()
+                    }
+                } else {
+                    let hits = if head.starts_with("POST /kb-docs,other-docs/_search") {
+                        vec![
+                            json!({
+                                "_index": "kb-docs", "_id": "k1", "_score": 10.0,
+                                "_source": { "ax_path": "a.md", "ax_format": "md", "title": "KB Hit" },
+                                "fields": { "_passage": [{ "field": "body", "start_offset": 0, "end_offset": 5, "text": "alpha" }] }
+                            }),
+                            json!({
+                                "_index": "other-docs", "_id": "o1", "_score": 9.0,
+                                "_source": { "ax_path": "b.md", "ax_format": "md", "title": "Other Concrete Hit" },
+                                "fields": { "_passage": [{ "field": "body", "start_offset": 0, "end_offset": 5, "text": "alpha" }] }
+                            }),
+                        ]
+                    } else {
+                        vec![json!({
+                            "_index": "kb-docs", "_id": "k1", "_score": 10.0,
+                            "_source": { "ax_path": "a.md", "ax_format": "md", "title": "KB Hit" },
+                            "fields": { "_passage": [{ "field": "body", "start_offset": 0, "end_offset": 5, "text": "alpha" }] }
+                        })]
+                    };
+                    json!({
+                        "took": 1,
+                        "hits": { "total": { "value": hits.len(), "relation": "eq" }, "hits": hits }
+                    })
+                    .to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).expect("write");
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[[sources]]
+key = "kb"
+name = "Public KB"
+path = "/tmp"
+prefix = "kb"
+group = "pub"
+
+[[sources]]
+key = "other"
+name = "Other KB"
+path = "/tmp"
+prefix = "other"
+group = "pub"
+"#
+            ),
+            Path::new("p2_5_mcp.toml"),
+        )
+        .expect("cfg");
+        let cache_file = IndexRouter::cache_file_path(&cfg);
+        drop(fs::remove_file(&cache_file));
+        let _cleanup = CleanupFile(cache_file);
+
+        let mut state = McpRuntimeState::new(cfg.clone(), true);
+        let run_search = |st: &mut McpRuntimeState, id: u64| -> String {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "kb_search", "arguments": { "query": "alpha", "scope": "all" } }
+            });
+            let line = format!("{}\n", serde_json::to_string(&req).expect("encode"));
+            let mut r = io::Cursor::new(line.into_bytes());
+            let mut w = Vec::new();
+            serve_io_watched(&mut r, &mut w, st);
+            let out_s = String::from_utf8(w).expect("utf8");
+            let v: Value = serde_json::from_str(out_s.trim()).expect("json");
+            assert_eq!(
+                v.pointer("/result/isError").and_then(Value::as_bool),
+                Some(false)
+            );
+            v.pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .expect("text")
+                .to_string()
+        };
+
+        let t1 = run_search(&mut state, 1);
+        assert!(t1.contains("KB Hit"));
+        assert_eq!(cat_calls.load(Ordering::SeqCst), 1);
+
+        // Warm call within 120s TTL reuses in-memory router (no extra /_cat/indices).
+        let t2 = run_search(&mut state, 2);
+        assert!(t2.contains("KB Hit"));
+        assert_eq!(cat_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate `kbwall sync` creating `other-docs` and invalidating disk route cache.
+        has_other.store(true, Ordering::SeqCst);
+        IndexRouter::invalidate_disk_cache(&cfg);
+
+        // Next MCP call immediately detects disk invalidation, rebuilds router, and routes concretely!
+        let t3 = run_search(&mut state, 3);
+        assert!(
+            t3.contains("Other Concrete Hit"),
+            "MCP must detect sync disk invalidation immediately: {t3}"
+        );
+        assert_eq!(cat_calls.load(Ordering::SeqCst), 2);
+
+        srv.join().expect("join");
     }
 }

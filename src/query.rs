@@ -1021,6 +1021,92 @@ fn build_cjk_recall_clause(
     }
 }
 
+fn build_sidecar_wildcard_body(
+    query: &str,
+    info: &QueryAnalysis,
+    limit: usize,
+    scope: &str,
+) -> Option<Value> {
+    let fetch_size = limit.saturating_mul(4).clamp(16, 64);
+    let raw_ws: Vec<&str> = query
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(4)
+        .collect();
+    let tokens: Vec<&str> = if !raw_ws.is_empty() {
+        raw_ws
+    } else if !info.unicode_terms.is_empty() {
+        info.unicode_terms
+            .iter()
+            .take(4)
+            .map(String::as_str)
+            .collect()
+    } else {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        vec![trimmed]
+    };
+
+    let mut must_clauses: Vec<Value> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let mut variants = if contains_cjk(tok) {
+            cjk_variants(tok)
+        } else {
+            vec![tok.to_string()]
+        };
+        variants.truncate(2);
+        let mut should: Vec<Value> = Vec::with_capacity(variants.len() * 3);
+        for v in variants {
+            let esc = escape_es_wildcard(&v);
+            if esc.is_empty() {
+                continue;
+            }
+            let pat = format!("*{esc}*");
+            should.push(json!({
+                "wildcard": { "title": { "value": pat, "case_insensitive": true, "boost": 3.5 } }
+            }));
+            should.push(json!({
+                "wildcard": { "text": { "value": pat, "case_insensitive": true, "boost": 2.5 } }
+            }));
+            should.push(json!({
+                "wildcard": { "ax_path": { "value": pat, "case_insensitive": true, "boost": 3.0 } }
+            }));
+        }
+        if !should.is_empty() {
+            must_clauses.push(json!({
+                "bool": {
+                    "should": should,
+                    "minimum_should_match": 1
+                }
+            }));
+        }
+    }
+    if must_clauses.is_empty() {
+        return None;
+    }
+
+    let mut bool_obj = json!({
+        "must": must_clauses,
+        "must_not": [{ "prefix": { "ax_format": "bak-" } }]
+    });
+    if scope == "docs" {
+        if let Some(map) = bool_obj.as_object_mut() {
+            map.insert(
+                "filter".to_string(),
+                json!([fts_terms_disjunction("ax_format", DOC_FORMATS)]),
+            );
+        }
+    }
+    Some(json!({
+        "query": { "bool": bool_obj },
+        "size": fetch_size,
+        "_source": FULL_SEARCH_SOURCE_FIELDS
+    }))
+}
+
 fn build_wildcard_fallback_body(
     query: &str,
     info: &QueryAnalysis,
@@ -1766,7 +1852,12 @@ fn is_metadata_only_passage_field(field: &str) -> bool {
     )
 }
 
-fn normalize_hits(raw_resp: &Value, cfg: &KbConfig, max_chars: usize) -> Vec<SearchHit> {
+fn normalize_hits(
+    raw_resp: &Value,
+    cfg: &KbConfig,
+    allowed_sources: &[&SourceConfig],
+    max_chars: usize,
+) -> Vec<SearchHit> {
     let Some(arr) = raw_resp.pointer("/hits/hits").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1917,27 +2008,27 @@ fn normalize_hits(raw_resp: &Value, cfg: &KbConfig, max_chars: usize) -> Vec<Sea
             .and_then(Value::as_u64)
             .filter(|&p| p > 0);
 
-        let owner = cfg.match_index_owner(&idx_name);
-        // P0-2 firewall guard: never leak excluded secret files or traversal paths via snippets.
-        if cfg.is_hit_path_blocked(owner, &rel_path) {
+        // P0-1 Fail-Closed scope guard: drop any hit from an unconfigured index or a source
+        // outside the resolved `allowed_sources` (e.g. overlapping shorter prefix `{prefix}-*`
+        // matching a longer peer prefix) so out-of-scope hits never surface or reach context_lines.
+        let Some(owner) = cfg.match_index_owner(&idx_name) else {
+            continue;
+        };
+        if !allowed_sources.iter().any(|s| s.key == owner.key) {
             continue;
         }
-        let (target_key, target_name, group, abs_path) = match owner {
-            Some(o) => {
-                let abs = if rel_path.is_empty() {
-                    o.path.display().to_string()
-                } else {
-                    o.path.join(&rel_path).display().to_string()
-                };
-                (o.key.clone(), o.name.clone(), o.group.clone(), abs)
-            }
-            None => (
-                String::new(),
-                idx_name.clone(),
-                String::new(),
-                rel_path.clone(),
-            ),
+        // P0-2 firewall guard: never leak excluded secret files or traversal paths via snippets.
+        if cfg.is_hit_path_blocked(Some(owner), &rel_path) {
+            continue;
+        }
+        let abs_path = if rel_path.is_empty() {
+            owner.path.display().to_string()
+        } else {
+            owner.path.join(&rel_path).display().to_string()
         };
+        let target_key = owner.key.clone();
+        let target_name = owner.name.clone();
+        let group = owner.group.clone();
 
         let score =
             (item.get("_score").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0).round() / 1000.0;
@@ -2876,7 +2967,13 @@ pub(crate) fn extract_zero_hits_diagnostic(
 }
 
 const INDEX_ROUTER_TTL_SECS: u64 = 120;
-const INDEX_ROUTER_CACHE_VERSION: u32 = 1;
+const INDEX_ROUTER_CACHE_VERSION: u32 = 2;
+
+static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_cache_tmp_seq() -> u64 {
+    CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) fn hash_symbol_lower(sym: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2893,11 +2990,21 @@ fn current_epoch_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-pub(crate) fn select_concrete_indices_for_prefix(prefix: &str, owned: &[String]) -> Vec<String> {
+/// Select concrete indices owned by `prefix`.
+/// - When `code_only` is `true` (`kb_def`, `scope="code"`, AST symbol scans) and either
+///   `{prefix}-docs` or `{prefix}-code` exists, narrow strictly to those primary indices so
+///   tabular CSV/sidecar indices are skipped.
+/// - For general `kb_search` (`scope="all"`/`"docs"`), retain EVERY owned index except `-rows`
+///   so tabular sidecars (e.g. `jiali-kb-works`) keep full recall.
+pub(crate) fn select_concrete_indices_for_prefix(
+    prefix: &str,
+    owned: &[String],
+    code_only: bool,
+) -> Vec<String> {
     let docs_idx = format!("{prefix}-docs");
     let code_idx = format!("{prefix}-code");
     let has_primary = owned.iter().any(|idx| idx == &docs_idx || idx == &code_idx);
-    let mut kept: Vec<String> = if has_primary {
+    let mut kept: Vec<String> = if code_only && has_primary {
         owned
             .iter()
             .filter(|idx| *idx == &docs_idx || *idx == &code_idx)
@@ -2915,6 +3022,47 @@ pub(crate) fn select_concrete_indices_for_prefix(prefix: &str, owned: &[String])
     kept
 }
 
+/// Build `{prefix}-*` wildcard fallback patterns for `fallback_sources`, appending ES-style
+/// `-<longer_peer>-*` exclusions for every configured peer whose prefix extends a fallback
+/// prefix (`{prefix}-...`) and is NOT part of `all_allowed_sources`.
+fn wildcard_patterns_for_sources(
+    cfg: &KbConfig,
+    fallback_sources: &[&SourceConfig],
+    all_allowed_sources: &[&SourceConfig],
+) -> Vec<String> {
+    let mut patterns: Vec<String> = Vec::with_capacity(fallback_sources.len());
+    for src in fallback_sources {
+        let pat = format!("{}-*", src.prefix);
+        if !patterns.contains(&pat) {
+            patterns.push(pat);
+        }
+    }
+    for src in fallback_sources {
+        let prefix_dash = format!("{}-", src.prefix);
+        for peer in &cfg.sources {
+            if peer.key == src.key {
+                continue;
+            }
+            if peer.prefix.starts_with(&prefix_dash)
+                && !all_allowed_sources.iter().any(|a| a.key == peer.key)
+            {
+                let excl = format!("-{}-*", peer.prefix);
+                if !patterns.contains(&excl) {
+                    patterns.push(excl);
+                }
+            }
+        }
+    }
+    patterns
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MappingProbeState {
+    #[default]
+    Unknown,
+    Verified,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct SourceRouteEntry {
     pub(crate) key: String,
@@ -2923,8 +3071,68 @@ pub(crate) struct SourceRouteEntry {
     pub(crate) index_fingerprints: Vec<(String, String, u64, u64)>,
     pub(crate) has_ast_or_code: bool,
     pub(crate) has_semantic_body: bool,
+    /// Per-index subset of `concrete_indices` confirmed to map `body` as `semantic_text`.
+    #[serde(default)]
+    pub(crate) semantic_indices: Vec<String>,
+    /// `Verified` once `/_mapping` succeeded for all `concrete_indices` (or `concrete_indices` is empty).
+    #[serde(default)]
+    pub(crate) mapping_state: MappingProbeState,
     pub(crate) symbols_scanned: bool,
     pub(crate) symbol_hashes: Vec<u64>,
+}
+
+impl SourceRouteEntry {
+    pub(crate) fn is_mapping_verified(&self) -> bool {
+        self.mapping_state == MappingProbeState::Verified
+    }
+
+    pub(crate) fn is_index_semantic(&self, idx_name: &str) -> bool {
+        if self.semantic_indices.is_empty() {
+            self.has_semantic_body
+        } else {
+            self.semantic_indices.iter().any(|s| s == idx_name)
+        }
+    }
+}
+
+/// Remove any cached index whose current `cfg.match_index_owner(idx)` is missing or belongs to
+/// another source key. Returns `true` if any mismatched index was stripped.
+fn sanitize_entry_ownership(cfg: &KbConfig, entry: &mut SourceRouteEntry) -> bool {
+    let mut stripped = false;
+    let orig_concrete = entry.concrete_indices.len();
+    entry.concrete_indices.retain(|idx| {
+        cfg.match_index_owner(idx)
+            .is_some_and(|owner| owner.key == entry.key)
+    });
+    if entry.concrete_indices.len() != orig_concrete {
+        stripped = true;
+    }
+
+    let orig_sem = entry.semantic_indices.len();
+    entry.semantic_indices.retain(|idx| {
+        cfg.match_index_owner(idx)
+            .is_some_and(|owner| owner.key == entry.key)
+            && entry.concrete_indices.contains(idx)
+    });
+    if entry.semantic_indices.len() != orig_sem {
+        stripped = true;
+    }
+
+    let orig_fps = entry.index_fingerprints.len();
+    entry.index_fingerprints.retain(|(idx, _, _, _)| {
+        cfg.match_index_owner(idx)
+            .is_some_and(|owner| owner.key == entry.key)
+            && entry.concrete_indices.contains(idx)
+    });
+    if entry.index_fingerprints.len() != orig_fps {
+        stripped = true;
+    }
+
+    if stripped {
+        entry.mapping_state = MappingProbeState::Unknown;
+        entry.has_semantic_body = !entry.semantic_indices.is_empty();
+    }
+    stripped
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2936,6 +3144,42 @@ struct CachedIndexRouterDisk {
     entries: Vec<SourceRouteEntry>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CachedIndexRouterHeader {
+    version: u32,
+    endpoint_url: String,
+    built_at_epoch_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiskCacheStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl DiskCacheStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IndexRouter {
     pub(crate) endpoint_url: String,
@@ -2944,11 +3188,10 @@ pub(crate) struct IndexRouter {
     pub(crate) symbols_populated: bool,
     pub(crate) entries: Vec<SourceRouteEntry>,
     pub(crate) has_ast_or_code_mask: u128,
-    pub(crate) has_semantic_body_mask: u128,
     pub(crate) extra_ast_or_code: HashSet<usize>,
-    pub(crate) extra_semantic_body: HashSet<usize>,
     pub(crate) symbol_owners: HashMap<u64, u128>,
     pub(crate) extra_symbol_owners: HashMap<u64, Vec<usize>>,
+    disk_stamp: Option<DiskCacheStamp>,
 }
 
 impl IndexRouter {
@@ -2978,9 +3221,7 @@ impl IndexRouter {
         entries: Vec<SourceRouteEntry>,
     ) -> Self {
         let mut has_ast_or_code_mask: u128 = 0;
-        let mut has_semantic_body_mask: u128 = 0;
         let mut extra_ast_or_code = HashSet::new();
-        let mut extra_semantic_body = HashSet::new();
         let mut symbol_owners: HashMap<u64, u128> = HashMap::new();
         let mut extra_symbol_owners: HashMap<u64, Vec<usize>> = HashMap::new();
 
@@ -2990,13 +3231,6 @@ impl IndexRouter {
                     has_ast_or_code_mask |= 1u128 << idx;
                 } else {
                     extra_ast_or_code.insert(idx);
-                }
-            }
-            if entry.has_semantic_body {
-                if idx < 128 {
-                    has_semantic_body_mask |= 1u128 << idx;
-                } else {
-                    extra_semantic_body.insert(idx);
                 }
             }
             for &sym_hash in &entry.symbol_hashes {
@@ -3018,16 +3252,49 @@ impl IndexRouter {
             symbols_populated,
             entries,
             has_ast_or_code_mask,
-            has_semantic_body_mask,
             extra_ast_or_code,
-            extra_semantic_body,
             symbol_owners,
             extra_symbol_owners,
+            disk_stamp: None,
+        }
+    }
+
+    pub(crate) fn all_mappings_verified(&self) -> bool {
+        self.entries
+            .iter()
+            .all(SourceRouteEntry::is_mapping_verified)
+    }
+
+    fn read_disk_built_at(path: &Path, expected_endpoint_url: &str) -> Option<u64> {
+        let raw = fs::read_to_string(path).ok()?;
+        let hdr: CachedIndexRouterHeader = serde_json::from_str(&raw).ok()?;
+        (hdr.version == INDEX_ROUTER_CACHE_VERSION && hdr.endpoint_url == expected_endpoint_url)
+            .then_some(hdr.built_at_epoch_secs)
+    }
+
+    fn disk_cache_is_still_matching(&self, cfg: &KbConfig) -> bool {
+        let path = Self::cache_file_path(cfg);
+        match (self.disk_stamp, fs::metadata(&path)) {
+            (Some(expected), Ok(meta)) => {
+                if DiskCacheStamp::from_metadata(&meta) != expected {
+                    return false;
+                }
+                Self::read_disk_built_at(&path, &cfg.endpoint.raw_url)
+                    .is_some_and(|disk_ts| disk_ts != 0 && disk_ts == self.built_at_epoch_secs)
+            }
+            (Some(_), Err(_)) => false,
+            (None, Ok(_)) => match Self::read_disk_built_at(&path, &cfg.endpoint.raw_url) {
+                Some(0) => false,
+                Some(disk_ts) if disk_ts > self.built_at_epoch_secs => false,
+                _ => true,
+            },
+            (None, Err(_)) => true,
         }
     }
 
     pub(crate) fn is_fresh_for(&self, cfg: &KbConfig, need_symbols: bool) -> bool {
         if !self.populated
+            || !self.all_mappings_verified()
             || self.endpoint_url != cfg.endpoint.raw_url
             || self.entries.len() != cfg.sources.len()
             || (need_symbols && !self.symbols_populated)
@@ -3038,10 +3305,15 @@ impl IndexRouter {
         if now.saturating_sub(self.built_at_epoch_secs) > INDEX_ROUTER_TTL_SECS {
             return false;
         }
-        self.entries
+        if !self
+            .entries
             .iter()
             .zip(&cfg.sources)
             .all(|(e, s)| e.key == s.key && e.prefix == s.prefix)
+        {
+            return false;
+        }
+        self.disk_cache_is_still_matching(cfg)
     }
 
     pub(crate) fn source_has_code(&self, src_idx: usize) -> bool {
@@ -3049,14 +3321,6 @@ impl IndexRouter {
             (self.has_ast_or_code_mask & (1u128 << src_idx)) != 0
         } else {
             self.extra_ast_or_code.contains(&src_idx)
-        }
-    }
-
-    pub(crate) fn source_has_semantic_body(&self, src_idx: usize) -> bool {
-        if src_idx < 128 {
-            (self.has_semantic_body_mask & (1u128 << src_idx)) != 0
-        } else {
-            self.extra_semantic_body.contains(&src_idx)
         }
     }
 
@@ -3083,12 +3347,10 @@ impl IndexRouter {
         (parsed.version == INDEX_ROUTER_CACHE_VERSION).then_some(parsed)
     }
 
-    fn write_disk_cache(&self, path: &Path) {
-        let Some(parent) = path.parent() else {
-            return;
-        };
+    fn write_disk_cache(&self, path: &Path) -> Option<DiskCacheStamp> {
+        let parent = path.parent()?;
         if fs::create_dir_all(parent).is_err() {
-            return;
+            return None;
         }
         let payload = CachedIndexRouterDisk {
             version: INDEX_ROUTER_CACHE_VERSION,
@@ -3097,17 +3359,23 @@ impl IndexRouter {
             symbols_populated: self.symbols_populated,
             entries: self.entries.clone(),
         };
-        let Ok(encoded) = serde_json::to_string(&payload) else {
-            return;
-        };
+        let encoded = serde_json::to_string(&payload).ok()?;
         let tmp_path = parent.join(format!(
-            ".index_route_tmp_{}_{}",
+            ".index_route_tmp_{}_{}_{}",
             std::process::id(),
-            current_epoch_secs()
+            current_epoch_secs(),
+            next_cache_tmp_seq()
         ));
-        if fs::write(&tmp_path, encoded).is_ok() && fs::rename(&tmp_path, path).is_err() {
-            drop(fs::remove_file(&tmp_path));
+        if fs::write(&tmp_path, encoded).is_err() {
+            return None;
         }
+        if fs::rename(&tmp_path, path).is_err() {
+            drop(fs::remove_file(&tmp_path));
+            return None;
+        }
+        fs::metadata(path)
+            .ok()
+            .map(|m| DiskCacheStamp::from_metadata(&m))
     }
 
     /// Expire the disk cache TTL while preserving per-source fingerprints so the next query
@@ -3118,7 +3386,11 @@ impl IndexRouter {
             disk.built_at_epoch_secs = 0;
             if let Ok(encoded) = serde_json::to_string(&disk) {
                 if let Some(parent) = path.parent() {
-                    let tmp = parent.join(format!(".index_route_inv_{}", std::process::id()));
+                    let tmp = parent.join(format!(
+                        ".index_route_inv_{}_{}",
+                        std::process::id(),
+                        next_cache_tmp_seq()
+                    ));
                     if fs::write(&tmp, encoded).is_ok() {
                         if fs::rename(&tmp, &path).is_err() {
                             drop(fs::remove_file(&tmp));
@@ -3138,8 +3410,25 @@ impl IndexRouter {
         need_symbols: bool,
     ) -> Option<Self> {
         let cache_path = Self::cache_file_path(cfg);
-        let prev_disk =
-            Self::read_disk_cache(&cache_path).filter(|d| d.endpoint_url == cfg.endpoint.raw_url);
+        Self::load_or_build_at(cfg, client, need_symbols, &cache_path)
+    }
+
+    fn load_or_build_at(
+        cfg: &KbConfig,
+        client: &ReadOnlyHttpClient,
+        need_symbols: bool,
+        cache_path: &Path,
+    ) -> Option<Self> {
+        let mut prev_disk =
+            Self::read_disk_cache(cache_path).filter(|d| d.endpoint_url == cfg.endpoint.raw_url);
+        let mut any_ownership_tampered = false;
+        if let Some(ref mut disk) = prev_disk {
+            for entry in &mut disk.entries {
+                if sanitize_entry_ownership(cfg, entry) {
+                    any_ownership_tampered = true;
+                }
+            }
+        }
 
         if let Some(ref disk) = prev_disk {
             let now = current_epoch_secs();
@@ -3149,21 +3438,36 @@ impl IndexRouter {
                     .iter()
                     .zip(&cfg.sources)
                     .all(|(e, s)| e.key == s.key && e.prefix == s.prefix);
-            if sources_align
+            let all_verified = disk
+                .entries
+                .iter()
+                .all(SourceRouteEntry::is_mapping_verified);
+            if !any_ownership_tampered
+                && all_verified
+                && sources_align
+                && disk.built_at_epoch_secs != 0
                 && now.saturating_sub(disk.built_at_epoch_secs) <= INDEX_ROUTER_TTL_SECS
                 && (!need_symbols || disk.symbols_populated)
             {
-                return Some(Self::from_entries(
+                let mut router = Self::from_entries(
                     disk.endpoint_url.clone(),
                     disk.built_at_epoch_secs,
                     disk.symbols_populated,
                     disk.entries.clone(),
-                ));
+                );
+                router.disk_stamp = fs::metadata(cache_path)
+                    .ok()
+                    .map(|m| DiskCacheStamp::from_metadata(&m));
+                return Some(router);
             }
         }
 
-        let built = Self::build_from_engine(cfg, client, need_symbols, prev_disk.as_ref())?;
-        built.write_disk_cache(&cache_path);
+        let mut built = Self::build_from_engine(cfg, client, need_symbols, prev_disk.as_ref())?;
+        // P1-2: never persist a router containing unverified `/_mapping` entries so transient
+        // engine errors cannot lock `has_semantic_body = false` across future refreshes.
+        if built.all_mappings_verified() {
+            built.disk_stamp = built.write_disk_cache(cache_path);
+        }
         Some(built)
     }
 
@@ -3233,20 +3537,24 @@ impl IndexRouter {
 
         let mut entries: Vec<SourceRouteEntry> = Vec::with_capacity(cfg.sources.len());
         let mut need_mapping_indices: Vec<String> = Vec::new();
+        let mut need_mapping_positions: HashSet<usize> = HashSet::new();
         let mut need_symbol_scan_positions: Vec<usize> = Vec::new();
 
         for (pos, src) in cfg.sources.iter().enumerate() {
             let mut fps = owned_by_key.remove(src.key.as_str()).unwrap_or_default();
             fps.sort_by(|a, b| a.0.cmp(&b.0));
             let owned_names: Vec<String> = fps.iter().map(|t| t.0.clone()).collect();
-            let concrete = select_concrete_indices_for_prefix(&src.prefix, &owned_names);
+            let concrete = select_concrete_indices_for_prefix(&src.prefix, &owned_names, false);
             let concrete_fps: Vec<(String, String, u64, u64)> = fps
                 .into_iter()
                 .filter(|(n, _, _, _)| concrete.contains(n))
                 .collect();
 
             if let Some(prev) = prev_by_key.get(&(src.key.as_str(), src.prefix.as_str())) {
-                if prev.concrete_indices == concrete && prev.index_fingerprints == concrete_fps {
+                if prev.is_mapping_verified()
+                    && prev.concrete_indices == concrete
+                    && prev.index_fingerprints == concrete_fps
+                {
                     let reused = (*prev).clone();
                     if need_symbols
                         && src.default_included
@@ -3260,13 +3568,17 @@ impl IndexRouter {
                 }
             }
 
-            for idx_name in &concrete {
-                if !need_mapping_indices.contains(idx_name) {
-                    need_mapping_indices.push(idx_name.clone());
+            let is_empty = concrete.is_empty();
+            if !is_empty {
+                need_mapping_positions.insert(pos);
+                for idx_name in &concrete {
+                    if !need_mapping_indices.contains(idx_name) {
+                        need_mapping_indices.push(idx_name.clone());
+                    }
                 }
-            }
-            if need_symbols && src.default_included && !concrete.is_empty() {
-                need_symbol_scan_positions.push(pos);
+                if need_symbols && src.default_included {
+                    need_symbol_scan_positions.push(pos);
+                }
             }
             entries.push(SourceRouteEntry {
                 key: src.key.clone(),
@@ -3275,45 +3587,76 @@ impl IndexRouter {
                 index_fingerprints: concrete_fps,
                 has_ast_or_code: true,
                 has_semantic_body: false,
+                semantic_indices: Vec::new(),
+                mapping_state: if is_empty {
+                    MappingProbeState::Verified
+                } else {
+                    MappingProbeState::Unknown
+                },
                 symbols_scanned: false,
                 symbol_hashes: Vec::new(),
             });
         }
 
         // Query `/_mapping` in batches of 32 concrete indices so request path length stays compact.
+        // Any failed batch (or index missing from the response) stays `mapping_verified = false`
+        // so transient failures never lock `has_semantic_body = false`.
         if !need_mapping_indices.is_empty() {
             let mut sem_set: HashSet<String> = HashSet::new();
+            let mut failed_mapping_indices: HashSet<String> = HashSet::new();
             for chunk in need_mapping_indices.chunks(32) {
                 let path = format!("/{}/_mapping", chunk.join(","));
-                if let Ok(Value::Object(map)) = client.get_json(&path, Duration::from_secs(4)) {
-                    for (idx_name, idx_val) in map {
-                        let is_sem = idx_val
-                            .pointer("/mappings/properties/body/type")
-                            .and_then(Value::as_str)
-                            == Some("semantic_text");
-                        if is_sem {
-                            sem_set.insert(idx_name);
+                match client.get_json(&path, Duration::from_secs(4)) {
+                    Ok(Value::Object(map)) => {
+                        for idx_name in chunk {
+                            match map.get(idx_name) {
+                                Some(idx_val) => {
+                                    let is_sem = idx_val
+                                        .pointer("/mappings/properties/body/type")
+                                        .and_then(Value::as_str)
+                                        == Some("semantic_text");
+                                    if is_sem {
+                                        sem_set.insert(idx_name.clone());
+                                    }
+                                }
+                                None => {
+                                    failed_mapping_indices.insert(idx_name.clone());
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for idx_name in chunk {
+                            failed_mapping_indices.insert(idx_name.clone());
                         }
                     }
                 }
             }
-            for entry in &mut entries {
-                if !entry.concrete_indices.is_empty()
-                    && entry
+            for pos in need_mapping_positions {
+                if let Some(entry) = entries.get_mut(pos) {
+                    let any_failed = entry
                         .concrete_indices
                         .iter()
-                        .any(|i| need_mapping_indices.contains(i))
-                {
-                    entry.has_semantic_body = entry
+                        .any(|idx| failed_mapping_indices.contains(idx));
+                    entry.semantic_indices = entry
                         .concrete_indices
                         .iter()
-                        .all(|idx| sem_set.contains(idx));
+                        .filter(|idx| sem_set.contains(*idx))
+                        .cloned()
+                        .collect();
+                    entry.has_semantic_body = !entry.semantic_indices.is_empty();
+                    entry.mapping_state = if any_failed {
+                        MappingProbeState::Unknown
+                    } else {
+                        MappingProbeState::Verified
+                    };
                 }
             }
         }
 
-        // Parallel 4-thread AST symbol + code capability scan on default sources (keeping
-        // opt-in giant SDK segments out of XERJ's 128 MiB segment hydration cache).
+        // Parallel 4-thread AST symbol + code capability scan on default sources (narrowed to
+        // primary `-docs`/`-code` indices to keep tabular sidecars and opt-in SDK segments out of
+        // XERJ's 128 MiB segment hydration cache).
         if need_symbols && !need_symbol_scan_positions.is_empty() {
             let tasks: Vec<(usize, Vec<String>, bool)> = need_symbol_scan_positions
                 .iter()
@@ -3323,7 +3666,9 @@ impl IndexRouter {
                         .sources
                         .get(pos)
                         .is_some_and(SourceConfig::uses_code_analyzer);
-                    Some((pos, e.concrete_indices.clone(), uses_code))
+                    let code_indices =
+                        select_concrete_indices_for_prefix(&e.prefix, &e.concrete_indices, true);
+                    Some((pos, code_indices, uses_code))
                 })
                 .collect();
 
@@ -3723,7 +4068,11 @@ pub(crate) fn attach_hit_contexts(hits: &mut [SearchHit], cfg: &KbConfig, contex
         return;
     }
     for hit in hits.iter_mut() {
-        if hit.abs_path.is_empty() {
+        if hit.abs_path.is_empty()
+            || cfg
+                .match_index_owner(&hit.index)
+                .is_none_or(|o| o.key != hit.target_key)
+        {
             continue;
         }
         let Some((start, end)) = parse_line_range(&hit.lines) else {
@@ -3763,6 +4112,9 @@ struct RoutedSearchTargets {
     all_indices: Vec<String>,
     sem_indices: Vec<String>,
     non_sem_indices: Vec<String>,
+    /// Non-primary tabular sidecar indices (neither `{prefix}-docs` nor `{prefix}-code`)
+    /// owned by `allowed_sources` when `scope != "code"`.
+    sidecar_indices: Vec<String>,
     used_concrete: bool,
 }
 
@@ -3777,56 +4129,98 @@ fn resolve_routed_search_targets(
             && r.endpoint_url == cfg.endpoint.raw_url
             && r.entries.len() == cfg.sources.len()
     }) else {
-        let patterns: Vec<String> = allowed_sources
-            .iter()
-            .map(|s| format!("{}-*", s.prefix))
-            .collect();
+        let patterns = wildcard_patterns_for_sources(cfg, allowed_sources, allowed_sources);
         return RoutedSearchTargets {
             all_indices: patterns,
             sem_indices: Vec::new(),
             non_sem_indices: Vec::new(),
+            sidecar_indices: Vec::new(),
             used_concrete: false,
         };
     };
 
+    let code_only = scope == "code";
     let mut all_indices = Vec::new();
     let mut sem_indices = Vec::new();
     let mut non_sem_indices = Vec::new();
+    let mut sidecar_indices = Vec::new();
+    let mut fallback_sources: Vec<&SourceConfig> = Vec::new();
+    let mut has_any_concrete = false;
 
     for allowed in allowed_sources {
         let Some(src_idx) = cfg.sources.iter().position(|s| s.key == allowed.key) else {
             continue;
         };
         let Some(entry) = rt.entries.get(src_idx) else {
+            fallback_sources.push(allowed);
             continue;
         };
-        if scope == "code" && entry.symbols_scanned && !rt.source_has_code(src_idx) {
+        if code_only && entry.symbols_scanned && !rt.source_has_code(src_idx) {
             continue;
         }
-        let is_sem = rt.source_has_semantic_body(src_idx);
-        for idx_name in &entry.concrete_indices {
-            if !all_indices.contains(idx_name) {
+        let owned_concrete: Vec<String> = entry
+            .concrete_indices
+            .iter()
+            .filter(|idx| {
+                cfg.match_index_owner(idx)
+                    .is_some_and(|owner| owner.key == allowed.key)
+            })
+            .cloned()
+            .collect();
+        let selected =
+            select_concrete_indices_for_prefix(&entry.prefix, &owned_concrete, code_only);
+        if selected.is_empty() {
+            // P2-5: an allowed source with no known concrete indices yet falls back to its own
+            // `{prefix}-*` wildcard instead of being skipped for up to 120s.
+            fallback_sources.push(allowed);
+            continue;
+        }
+        has_any_concrete = true;
+        let docs_idx = format!("{}-docs", entry.prefix);
+        let code_idx = format!("{}-code", entry.prefix);
+        for idx_name in selected {
+            if !all_indices.contains(&idx_name) {
                 all_indices.push(idx_name.clone());
             }
-            if is_sem {
-                if !sem_indices.contains(idx_name) {
-                    sem_indices.push(idx_name.clone());
+            if !code_only
+                && idx_name != docs_idx
+                && idx_name != code_idx
+                && !sidecar_indices.contains(&idx_name)
+            {
+                sidecar_indices.push(idx_name.clone());
+            }
+            // P1-2: if `/_mapping` failed for this source (`MappingProbeState::Unknown`), keep it in
+            // `sem_indices` so `hybrid` can still be attempted with existing HTTP 400 fallback.
+            let try_sem = !entry.is_mapping_verified() || entry.is_index_semantic(&idx_name);
+            if try_sem {
+                if !sem_indices.contains(&idx_name) {
+                    sem_indices.push(idx_name);
                 }
-            } else if !non_sem_indices.contains(idx_name) {
-                non_sem_indices.push(idx_name.clone());
+            } else if !non_sem_indices.contains(&idx_name) {
+                non_sem_indices.push(idx_name);
+            }
+        }
+    }
+
+    if !fallback_sources.is_empty() {
+        let fb_patterns = wildcard_patterns_for_sources(cfg, &fallback_sources, allowed_sources);
+        for pat in fb_patterns {
+            if !all_indices.contains(&pat) {
+                all_indices.push(pat.clone());
+            }
+            if has_any_concrete && !non_sem_indices.contains(&pat) {
+                non_sem_indices.push(pat);
             }
         }
     }
 
     if all_indices.is_empty() {
-        let patterns: Vec<String> = allowed_sources
-            .iter()
-            .map(|s| format!("{}-*", s.prefix))
-            .collect();
+        let patterns = wildcard_patterns_for_sources(cfg, allowed_sources, allowed_sources);
         return RoutedSearchTargets {
             all_indices: patterns,
             sem_indices: Vec::new(),
             non_sem_indices: Vec::new(),
+            sidecar_indices: Vec::new(),
             used_concrete: false,
         };
     }
@@ -3835,7 +4229,62 @@ fn resolve_routed_search_targets(
         all_indices,
         sem_indices,
         non_sem_indices,
-        used_concrete: true,
+        sidecar_indices,
+        used_concrete: has_any_concrete,
+    }
+}
+
+/// Query keyword-mapped tabular sidecars (e.g. CSV indices whose `title`/`text` are `keyword`
+/// rather than analyzed `text`) in batches of 32 when `scope == "all"`. Every returned hit still
+/// passes through `normalize_hits` (P0-1 owner check + P0-2 secret/traversal firewall).
+fn query_sidecar_wildcard_hits(
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    sidecar_indices: &[String],
+    allowed_sources: &[&SourceConfig],
+    info: &QueryAnalysis,
+    req: &SearchRequest<'_>,
+) -> (Vec<SearchHit>, u64, u64) {
+    if sidecar_indices.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let Some(body) = build_sidecar_wildcard_body(req.query.trim(), info, req.limit, "all") else {
+        return (Vec::new(), 0, 0);
+    };
+    let timeout = Duration::from_secs(10);
+    let mut hits = Vec::new();
+    let mut total_acc = 0u64;
+    let mut max_took = 0u64;
+    for chunk in sidecar_indices.chunks(32) {
+        let path = format!(
+            "/{}/_search?strict_unknown_fields=false&ignore_unavailable=true",
+            chunk.join(",")
+        );
+        if let Ok(raw) = client.post_search_json(&path, &body, timeout) {
+            max_took = max_took.max(raw.get("took").and_then(Value::as_u64).unwrap_or(0));
+            let chunk_hits = normalize_hits(&raw, cfg, allowed_sources, req.max_chars);
+            if !chunk_hits.is_empty() {
+                let raw_tot = raw
+                    .pointer("/hits/total/value")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(chunk_hits.len() as u64);
+                total_acc = total_acc.saturating_add(raw_tot.max(chunk_hits.len() as u64));
+                hits.extend(chunk_hits);
+            }
+        }
+    }
+    (hits, total_acc, max_took)
+}
+
+fn merge_unique_hits(primary: &mut Vec<SearchHit>, extra: Vec<SearchHit>) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<(String, String)> = primary.iter().map(hit_dedup_key).collect();
+    for hit in extra {
+        if seen.insert(hit_dedup_key(&hit)) {
+            primary.push(hit);
+        }
     }
 }
 
@@ -3843,6 +4292,7 @@ struct SearchLegParams<'a> {
     q: &'a str,
     scope: &'a str,
     info: &'a QueryAnalysis,
+    allowed_sources: &'a [&'a SourceConfig],
     search_path: &'a str,
     initial_mode: &'a str,
     allow_wildcard_fallback: bool,
@@ -3893,7 +4343,7 @@ fn execute_search_leg_on_path(
         Err(e) => return Err(e.to_string()),
     };
 
-    let mut hits = normalize_hits(&raw, cfg, req.max_chars);
+    let mut hits = normalize_hits(&raw, cfg, params.allowed_sources, req.max_chars);
     let anchor_count = params.info.unicode_terms.len() + params.info.clause_groups.len();
     let has_cjk_units = !params.info.cjk_words.is_empty() || !params.info.bigram_groups.is_empty();
     let can_relax = anchor_count >= 2
@@ -3924,13 +4374,13 @@ fn execute_search_leg_on_path(
         fuzzy_used = has_fuzzy_eligible;
         if let Ok(r2) = run(active_mode, false, has_fuzzy_eligible) {
             initial_raw_fallback = Some(std::mem::replace(&mut raw, r2));
-            hits = normalize_hits(&raw, cfg, req.max_chars);
+            hits = normalize_hits(&raw, cfg, params.allowed_sources, req.max_chars);
         }
     } else if hits.is_empty() && has_fuzzy_eligible {
         fuzzy_used = true;
         if let Ok(r2) = run(active_mode, true, true) {
             initial_raw_fallback = Some(std::mem::replace(&mut raw, r2));
-            hits = normalize_hits(&raw, cfg, req.max_chars);
+            hits = normalize_hits(&raw, cfg, params.allowed_sources, req.max_chars);
         }
     } else if !hits.is_empty()
         && hits.len() < req.limit.min(3)
@@ -3945,7 +4395,7 @@ fn execute_search_leg_on_path(
             params.scope,
         );
         if let Ok(r_bf) = client.post_search_json(params.search_path, &bf_body, timeout) {
-            let bf_hits = normalize_hits(&r_bf, cfg, req.max_chars);
+            let bf_hits = normalize_hits(&r_bf, cfg, params.allowed_sources, req.max_chars);
             if !bf_hits.is_empty() {
                 let max_bf = bf_hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
                 let strict_floor = max_bf * 1.45 + 30.0;
@@ -3995,7 +4445,7 @@ fn execute_search_leg_on_path(
     {
         let wc_body = build_wildcard_fallback_body(params.q, params.info, req.limit, params.scope);
         if let Ok(r3) = client.post_search_json(params.search_path, &wc_body, timeout) {
-            let wc_hits = normalize_hits(&r3, cfg, req.max_chars);
+            let wc_hits = normalize_hits(&r3, cfg, params.allowed_sources, req.max_chars);
             if !wc_hits.is_empty() {
                 raw = r3;
                 hits = wc_hits;
@@ -4084,7 +4534,7 @@ pub(crate) fn execute_search_routed(
             limit: over_limit,
             ..*req
         };
-        let (sem_res, text_res) = std::thread::scope(|s| {
+        let (sem_res, text_res, sidecar_res) = std::thread::scope(|s| {
             let h_sem = s.spawn(|| {
                 execute_search_leg_on_path(
                     cfg,
@@ -4094,6 +4544,7 @@ pub(crate) fn execute_search_routed(
                         q,
                         scope,
                         info: &info,
+                        allowed_sources: &sources,
                         search_path: &sem_path,
                         initial_mode: "hybrid",
                         allow_wildcard_fallback: true,
@@ -4109,11 +4560,24 @@ pub(crate) fn execute_search_routed(
                         q,
                         scope,
                         info: &info,
+                        allowed_sources: &sources,
                         search_path: &text_path,
                         initial_mode: "bm25",
                         allow_wildcard_fallback: true,
                     },
                 )
+            });
+            let h_sidecar = (scope == "all" && !targets.sidecar_indices.is_empty()).then(|| {
+                s.spawn(|| {
+                    query_sidecar_wildcard_hits(
+                        cfg,
+                        client,
+                        &targets.sidecar_indices,
+                        &sources,
+                        &info,
+                        &leg_req,
+                    )
+                })
             });
             let r_sem = h_sem
                 .join()
@@ -4121,10 +4585,15 @@ pub(crate) fn execute_search_routed(
             let r_txt = h_txt
                 .join()
                 .unwrap_or_else(|_| Err("hybrid text worker panicked".to_string()));
-            (r_sem, r_txt)
+            let r_sc = h_sidecar
+                .and_then(|h| h.join().ok())
+                .unwrap_or_else(|| (Vec::new(), 0, 0));
+            (r_sem, r_txt, r_sc)
         });
         let sem_out = sem_res?;
-        let txt_out = text_res?;
+        let mut txt_out = text_res?;
+        let (sc_hits, sc_total, sc_took) = sidecar_res;
+        merge_unique_hits(&mut txt_out.hits, sc_hits);
         let reranked_sem = rerank_and_dedup_hits(sem_out.hits, q, &info, over_limit);
         let reranked_txt = rerank_and_dedup_hits(txt_out.hits, q, &info, over_limit);
         let fused = fuse_rrf_hit_lists(&[reranked_sem, reranked_txt], req.limit);
@@ -4140,7 +4609,14 @@ pub(crate) fn execute_search_routed(
             .pointer("/hits/total/value")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let total = tot_sem.saturating_add(tot_txt).max(fused.len() as u64);
+        let total = if fused.is_empty() {
+            0
+        } else {
+            tot_sem
+                .saturating_add(tot_txt)
+                .saturating_add(sc_total)
+                .max(fused.len() as u64)
+        };
         let mode_used = if sem_out.mode_used == "bm25_fallback" {
             "bm25_fallback".to_string()
         } else {
@@ -4151,7 +4627,7 @@ pub(crate) fn execute_search_routed(
             scope: scope.to_string(),
             group: req.group.unwrap_or("all").to_string(),
             mode_used,
-            took_ms: took_sem.max(took_txt),
+            took_ms: took_sem.max(took_txt).max(sc_took),
             total,
             fuzzy_used: sem_out.fuzzy_used || txt_out.fuzzy_used,
             anchor_relaxed: sem_out.anchor_relaxed || txt_out.anchor_relaxed,
@@ -4171,27 +4647,74 @@ pub(crate) fn execute_search_routed(
     let search_path =
         format!("/{index_pattern}/_search?strict_unknown_fields=false&ignore_unavailable=true");
 
-    let leg_out = execute_search_leg_on_path(
-        cfg,
-        client,
-        req,
-        &SearchLegParams {
-            q,
-            scope,
-            info: &info,
-            search_path: &search_path,
-            initial_mode,
-            allow_wildcard_fallback: targets.used_concrete,
-        },
-    )?;
+    let (mut leg_out, (sc_hits, sc_total, sc_took)) =
+        if scope == "all" && targets.used_concrete && !targets.sidecar_indices.is_empty() {
+            let (leg_res, sc_res) = std::thread::scope(|s| {
+                let h_leg = s.spawn(|| {
+                    execute_search_leg_on_path(
+                        cfg,
+                        client,
+                        req,
+                        &SearchLegParams {
+                            q,
+                            scope,
+                            info: &info,
+                            allowed_sources: &sources,
+                            search_path: &search_path,
+                            initial_mode,
+                            allow_wildcard_fallback: targets.used_concrete,
+                        },
+                    )
+                });
+                let h_sc = s.spawn(|| {
+                    query_sidecar_wildcard_hits(
+                        cfg,
+                        client,
+                        &targets.sidecar_indices,
+                        &sources,
+                        &info,
+                        req,
+                    )
+                });
+                let r_leg = h_leg
+                    .join()
+                    .unwrap_or_else(|_| Err("search worker panicked".to_string()));
+                let r_sc = h_sc.join().unwrap_or_else(|_| (Vec::new(), 0, 0));
+                (r_leg, r_sc)
+            });
+            (leg_res?, sc_res)
+        } else {
+            let leg = execute_search_leg_on_path(
+                cfg,
+                client,
+                req,
+                &SearchLegParams {
+                    q,
+                    scope,
+                    info: &info,
+                    allowed_sources: &sources,
+                    search_path: &search_path,
+                    initial_mode,
+                    allow_wildcard_fallback: targets.used_concrete,
+                },
+            )?;
+            (leg, (Vec::new(), 0, 0))
+        };
 
+    merge_unique_hits(&mut leg_out.hits, sc_hits);
     let hits = rerank_and_dedup_hits(leg_out.hits, q, &info, req.limit);
-    let took_ms = leg_out.raw.get("took").and_then(Value::as_u64).unwrap_or(0);
+    let took_ms = leg_out
+        .raw
+        .get("took")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(sc_took);
     let raw_total = leg_out
         .raw
         .pointer("/hits/total/value")
         .and_then(Value::as_u64)
-        .unwrap_or(hits.len() as u64);
+        .unwrap_or(0)
+        .saturating_add(sc_total);
     let total = if hits.is_empty() {
         0
     } else {
@@ -4966,7 +5489,12 @@ fn format_code_signature(raw: &str, max_lines: usize, max_chars: usize) -> Strin
     out
 }
 
-pub(crate) fn normalize_def_hits(raw_resp: &Value, cfg: &KbConfig, limit: usize) -> Vec<DefHit> {
+pub(crate) fn normalize_def_hits(
+    raw_resp: &Value,
+    cfg: &KbConfig,
+    allowed_sources: &[&SourceConfig],
+    limit: usize,
+) -> Vec<DefHit> {
     let Some(arr) = raw_resp.pointer("/hits/hits").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -4995,27 +5523,25 @@ pub(crate) fn normalize_def_hits(raw_resp: &Value, cfg: &KbConfig, limit: usize)
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let owner = cfg.match_index_owner(&idx_name);
-        // P0-2 firewall guard: never leak excluded secret files or traversal paths via definitions.
-        if cfg.is_hit_path_blocked(owner, &rel_path) {
+        // P0-1 Fail-Closed scope guard: drop definitions from unconfigured or out-of-scope sources.
+        let Some(owner) = cfg.match_index_owner(&idx_name) else {
+            continue;
+        };
+        if !allowed_sources.iter().any(|s| s.key == owner.key) {
             continue;
         }
-        let (target_key, target_name, group, abs_path) = match owner {
-            Some(o) => {
-                let abs = if rel_path.is_empty() {
-                    o.path.display().to_string()
-                } else {
-                    o.path.join(&rel_path).display().to_string()
-                };
-                (o.key.clone(), o.name.clone(), o.group.clone(), abs)
-            }
-            None => (
-                String::new(),
-                idx_name.clone(),
-                String::new(),
-                rel_path.clone(),
-            ),
+        // P0-2 firewall guard: never leak excluded secret files or traversal paths via definitions.
+        if cfg.is_hit_path_blocked(Some(owner), &rel_path) {
+            continue;
+        }
+        let abs_path = if rel_path.is_empty() {
+            owner.path.display().to_string()
+        } else {
+            owner.path.join(&rel_path).display().to_string()
         };
+        let target_key = owner.key.clone();
+        let target_name = owner.name.clone();
+        let group = owner.group.clone();
 
         let start = src
             .get("start_line")
@@ -5273,27 +5799,51 @@ pub(crate) fn execute_def_routed(
     if let Some(rt) = valid_router {
         let mut allowed_indices_by_pos: Vec<(usize, Vec<String>)> = Vec::new();
         let mut all_code_concrete: Vec<String> = Vec::new();
+        let mut fallback_sources: Vec<&SourceConfig> = Vec::new();
+        let mut has_any_concrete = false;
         for allowed in &sources {
             let Some(pos) = cfg.sources.iter().position(|s| s.key == allowed.key) else {
                 continue;
             };
             let Some(entry) = rt.entries.get(pos) else {
+                fallback_sources.push(allowed);
                 continue;
             };
             if entry.symbols_scanned && !rt.source_has_code(pos) {
                 continue;
             }
-            if !entry.concrete_indices.is_empty() {
-                for idx_name in &entry.concrete_indices {
+            let owned_concrete: Vec<String> = entry
+                .concrete_indices
+                .iter()
+                .filter(|idx| {
+                    cfg.match_index_owner(idx)
+                        .is_some_and(|owner| owner.key == allowed.key)
+                })
+                .cloned()
+                .collect();
+            let code_indices =
+                select_concrete_indices_for_prefix(&entry.prefix, &owned_concrete, true);
+            if code_indices.is_empty() {
+                fallback_sources.push(allowed);
+            } else {
+                has_any_concrete = true;
+                for idx_name in &code_indices {
                     if !all_code_concrete.contains(idx_name) {
                         all_code_concrete.push(idx_name.clone());
                     }
                 }
-                allowed_indices_by_pos.push((pos, entry.concrete_indices.clone()));
+                allowed_indices_by_pos.push((pos, code_indices));
+            }
+        }
+        if !fallback_sources.is_empty() {
+            for pat in wildcard_patterns_for_sources(cfg, &fallback_sources, &sources) {
+                if !all_code_concrete.contains(&pat) {
+                    all_code_concrete.push(pat);
+                }
             }
         }
 
-        if !all_code_concrete.is_empty() {
+        if has_any_concrete && !all_code_concrete.is_empty() {
             // Fast Pass 1 (~2 ms): route single-identifier lookups directly to the 1–2 concrete
             // `-docs` indices matched in `IndexRouter`'s `u128` AST symbol bitmask!
             if is_single_ident && rt.symbols_populated {
@@ -5318,7 +5868,8 @@ pub(crate) fn execute_def_routed(
                     if let Ok(raw_direct) =
                         client.post_search_json(&direct_path, &exact_body, timeout)
                     {
-                        let direct_hits = normalize_def_hits(&raw_direct, cfg, fetch_size);
+                        let direct_hits =
+                            normalize_def_hits(&raw_direct, cfg, &sources, fetch_size);
                         let ranked = rerank_def_hits(direct_hits, qualifier, member, req.limit);
                         if !ranked.is_empty() {
                             let took_ms =
@@ -5353,7 +5904,7 @@ pub(crate) fn execute_def_routed(
                 let exact_body =
                     build_def_exact_ast_body(cleaned, kind_clean, lang_clean, fetch_size);
                 if let Ok(raw_exact) = client.post_search_json(&code_path, &exact_body, timeout) {
-                    let exact_hits = normalize_def_hits(&raw_exact, cfg, fetch_size);
+                    let exact_hits = normalize_def_hits(&raw_exact, cfg, &sources, fetch_size);
                     let ranked = rerank_def_hits(exact_hits, qualifier, member, req.limit);
                     if !ranked.is_empty() {
                         let took_ms = raw_exact.get("took").and_then(Value::as_u64).unwrap_or(0);
@@ -5380,7 +5931,7 @@ pub(crate) fn execute_def_routed(
             let raw = client
                 .post_search_json(&code_path, &broad_body, timeout)
                 .map_err(|e| e.to_string())?;
-            let raw_hits = normalize_def_hits(&raw, cfg, fetch_size);
+            let raw_hits = normalize_def_hits(&raw, cfg, &sources, fetch_size);
             let hits = rerank_def_hits(raw_hits, qualifier, member, req.limit);
             let took_ms = raw.get("took").and_then(Value::as_u64).unwrap_or(0);
             let raw_total = raw
@@ -5410,12 +5961,9 @@ pub(crate) fn execute_def_routed(
         }
     }
 
-    // Unrouted / unpopulated pass-through (`{prefix}-*`), preserving 1-shot mock test compatibility.
-    let index_pattern = sources
-        .iter()
-        .map(|s| format!("{}-*", s.prefix))
-        .collect::<Vec<_>>()
-        .join(",");
+    // Unrouted / unpopulated pass-through (`{prefix}-*` with `-<longer_peer>-*` defense-in-depth),
+    // preserving 1-shot mock test compatibility.
+    let index_pattern = wildcard_patterns_for_sources(cfg, &sources, &sources).join(",");
     let search_path =
         format!("/{index_pattern}/_search?strict_unknown_fields=false&ignore_unavailable=true");
     let body = build_def_body(cleaned, kind_clean, lang_clean, fetch_size);
@@ -5423,7 +5971,7 @@ pub(crate) fn execute_def_routed(
         .post_search_json(&search_path, &body, timeout)
         .map_err(|e| e.to_string())?;
 
-    let raw_hits = normalize_def_hits(&raw, cfg, fetch_size);
+    let raw_hits = normalize_def_hits(&raw, cfg, &sources, fetch_size);
     let hits = rerank_def_hits(raw_hits, qualifier, member, req.limit);
     let took_ms = raw.get("took").and_then(Value::as_u64).unwrap_or(0);
     let raw_total = raw
@@ -5825,7 +6373,8 @@ group = "notes"
                 ]
             }
         });
-        let hits = normalize_hits(&raw, &cfg, 200);
+        let allowed: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let hits = normalize_hits(&raw, &cfg, &allowed, 200);
         assert_eq!(hits.len(), 1);
         assert_eq!(
             hits.first().map(|h| h.rel_path.as_str()),
@@ -6040,8 +6589,10 @@ group = "notes"
             }
         });
 
-        let hits = normalize_hits(&raw, &cfg, 200);
-        assert_eq!(hits.len(), 3);
+        let allowed: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let hits = normalize_hits(&raw, &cfg, &allowed, 200);
+        // Hit 2 (`_system-hidden`, unowned system index) is dropped Fail-Closed by P0-1 owner guard.
+        assert_eq!(hits.len(), 2);
         // Hit 0 preserves XERJ's verified second-occurrence offset (disambiguating duplicate text).
         assert_eq!(
             hits.first().and_then(|h| h.cite.as_deref()),
@@ -6056,8 +6607,6 @@ group = "notes"
             hits.get(1).map(|h| h.snippet.as_str()),
             Some("Hybrid retrieval excerpt without _passage field.")
         );
-        // Hit 2 (`_`-prefixed system index) must NOT emit a `xerj://` handle.
-        assert_eq!(hits.get(2).and_then(|h| h.cite.as_deref()), None);
 
         let rendered = format_search_text(&SearchResponse {
             query: "重复".to_string(),
@@ -6742,7 +7291,8 @@ default_included = false
                 }]
             }
         });
-        let hits = normalize_hits(&ast_raw, &cfg, 240);
+        let allowed: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let hits = normalize_hits(&ast_raw, &cfg, &allowed, 240);
         assert_eq!(hits.len(), 1);
         let h0 = hits.first().unwrap();
         assert_eq!(h0.lines, "1919-1962");
@@ -6929,7 +7479,8 @@ default_included = false
             }
         });
 
-        let defs = normalize_def_hits(&raw_resp, &cfg, 5);
+        let allowed_defs: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let defs = normalize_def_hits(&raw_resp, &cfg, &allowed_defs, 5);
         assert_eq!(
             defs.len(),
             2,
@@ -7326,7 +7877,8 @@ exclude = ["excluded_dir/**"]
             }
         });
 
-        let norm = normalize_hits(&raw, &cfg, 260);
+        let allowed_norm: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let norm = normalize_hits(&raw, &cfg, &allowed_norm, 260);
         assert_eq!(
             norm.len(),
             3,
@@ -7359,7 +7911,7 @@ exclude = ["excluded_dir/**"]
         use std::net::{Shutdown, TcpListener};
         use std::thread;
 
-        let concrete = select_concrete_indices_for_prefix(
+        let concrete_code = select_concrete_indices_for_prefix(
             "wechat-jiali",
             &[
                 "wechat-jiali-docs".to_string(),
@@ -7367,8 +7919,27 @@ exclude = ["excluded_dir/**"]
                 "wechat-jiali-profiles-jiali-2".to_string(),
                 "wechat-jiali-table-rows".to_string(),
             ],
+            true,
         );
-        assert_eq!(concrete, vec!["wechat-jiali-docs".to_string()]);
+        assert_eq!(concrete_code, vec!["wechat-jiali-docs".to_string()]);
+        let concrete_search = select_concrete_indices_for_prefix(
+            "wechat-jiali",
+            &[
+                "wechat-jiali-docs".to_string(),
+                "wechat-jiali-profiles-jiali".to_string(),
+                "wechat-jiali-profiles-jiali-2".to_string(),
+                "wechat-jiali-table-rows".to_string(),
+            ],
+            false,
+        );
+        assert_eq!(
+            concrete_search,
+            vec![
+                "wechat-jiali-docs".to_string(),
+                "wechat-jiali-profiles-jiali".to_string(),
+                "wechat-jiali-profiles-jiali-2".to_string(),
+            ]
+        );
 
         // Verify `build_def_body` contains zero `"terms"` and zero `*`/`?` glob metacharacters.
         let def_dsl =
@@ -7498,6 +8069,8 @@ group = "law"
                     index_fingerprints: Vec::new(),
                     has_ast_or_code: true,
                     has_semantic_body: true,
+                    semantic_indices: vec!["p-core-docs".to_string()],
+                    mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: vec![hash_symbol_lower("parse_toml")],
                 },
@@ -7508,6 +8081,8 @@ group = "law"
                     index_fingerprints: Vec::new(),
                     has_ast_or_code: true,
                     has_semantic_body: true,
+                    semantic_indices: vec!["p-other-docs".to_string()],
+                    mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: vec![hash_symbol_lower("other_fn")],
                 },
@@ -7518,6 +8093,8 @@ group = "law"
                     index_fingerprints: Vec::new(),
                     has_ast_or_code: false,
                     has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
                     symbols_scanned: true,
                     symbol_hashes: Vec::new(),
                 },
@@ -7774,7 +8351,8 @@ group = "invest"
                 }]
             }
         });
-        let hits_q1 = normalize_hits(&raw_bad_passage, &cfg, 260);
+        let allowed_q1: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let hits_q1 = normalize_hits(&raw_bad_passage, &cfg, &allowed_q1, 260);
         let h0 = hits_q1.first().expect("hit");
         assert_ne!(
             h0.snippet, "pdf",
@@ -7868,5 +8446,700 @@ group = "invest"
                 "scope={scope}: relaxed query must keep structural identifier mandatory in its own must clause: {relaxed}"
             );
         }
+    }
+
+    #[test]
+    fn p0_1_overlapping_prefix_drops_out_of_scope_hits_and_blocks_context_lines_leak() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let tmp = std::env::temp_dir().join(format!("kbwall_p0_1_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        let pub_dir = tmp.join("kb");
+        let priv_dir = tmp.join("private");
+        fs::create_dir_all(&pub_dir).expect("mkdir pub");
+        fs::create_dir_all(&priv_dir).expect("mkdir priv");
+        let priv_file = priv_dir.join("notes.md");
+        fs::write(
+            &priv_file,
+            "PRIVATE_LINE_1 salary review confidential\nPRIVATE_LINE_2 alpha\n",
+        )
+        .expect("write priv");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_paths);
+
+        // Mock engine mimics an engine that ignores `-peer-*` exclusion and returns `kb-notes-docs`
+        // for `kb-*`, proving BOTH the `-kb-notes-*` wire exclusion AND Fail-Closed normalizer drop
+        // across Pass 1 search, fuzzy fallback, and `kb_def` (3 requests total).
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                let head = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if let Ok(mut guard) = seen_srv.lock() {
+                    guard.push(head);
+                }
+                let body = json!({
+                    "took": 1,
+                    "hits": {
+                        "total": { "value": 1, "relation": "eq" },
+                        "hits": [{
+                            "_index": "kb-notes-docs",
+                            "_id": "priv-1",
+                            "_score": 10.0,
+                            "_source": {
+                                "ax_path": "notes.md",
+                                "ax_format": "md",
+                                "title": "Private Notes",
+                                "name": "alpha",
+                                "start_line": 1,
+                                "end_line": 2,
+                                "code": "PRIVATE_LINE_1 salary review"
+                            },
+                            "fields": {
+                                "_passage": [{
+                                    "field": "body",
+                                    "start_offset": 0,
+                                    "end_offset": 5,
+                                    "text": "alpha"
+                                }]
+                            }
+                        }]
+                    }
+                })
+                .to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).expect("write");
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[security]
+allow_passage_read = true
+
+[[sources]]
+key = "kb"
+name = "Public KB"
+path = "{}"
+prefix = "kb"
+group = "pub"
+
+[[sources]]
+key = "private"
+name = "Private Notes"
+path = "{}"
+prefix = "kb-notes"
+group = "priv"
+default_included = false
+"#,
+                pub_dir.display().to_string().replace('\\', "\\\\"),
+                priv_dir.display().to_string().replace('\\', "\\\\")
+            ),
+            Path::new("p0_1.toml"),
+        )
+        .expect("cfg");
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+
+        let search_resp = execute_search_batch(
+            &cfg,
+            &client,
+            &["alpha".to_string()],
+            &SearchRequest {
+                query: "alpha",
+                target: Some("kb"),
+                group: None,
+                scope: "all",
+                include_non_default: true,
+                limit: 5,
+                mode: "bm25",
+                max_chars: 240,
+            },
+            2,
+            None,
+        )
+        .expect("search");
+        assert!(
+            search_resp.hits.is_empty(),
+            "out-of-scope kb-notes-docs hit must be dropped: {:?}",
+            search_resp.hits
+        );
+        assert_eq!(search_resp.total, 0);
+
+        let def_resp = execute_def_routed(
+            &cfg,
+            &client,
+            &DefRequest {
+                symbol: "alpha",
+                kind: None,
+                lang: None,
+                target: Some("kb"),
+                group: None,
+                include_non_default: true,
+                limit: 5,
+            },
+            None,
+        )
+        .expect("def");
+        assert!(
+            def_resp.hits.is_empty(),
+            "out-of-scope kb-notes-docs def hit must be dropped: {:?}",
+            def_resp.hits
+        );
+        assert_eq!(def_resp.total, 0);
+
+        // Defense-in-depth: attach_hit_contexts also refuses forged owner mismatch.
+        let mut forged = vec![SearchHit {
+            index: "kb-notes-docs".to_string(),
+            doc_id: "priv-1".to_string(),
+            cite: None,
+            target_key: "kb".to_string(),
+            target_name: "Public KB".to_string(),
+            group: "pub".to_string(),
+            format: "md".to_string(),
+            rel_path: "notes.md".to_string(),
+            abs_path: priv_file.display().to_string(),
+            title: "Forged".to_string(),
+            lines: "1-2".to_string(),
+            page: None,
+            pdf_pages_total: None,
+            score: 10.0,
+            snippet: "alpha".to_string(),
+            context: None,
+        }];
+        attach_hit_contexts(&mut forged, &cfg, 2);
+        assert!(
+            forged.first().and_then(|h| h.context.as_deref()).is_none(),
+            "attach_hit_contexts must refuse mismatched index owner"
+        );
+
+        srv.join().expect("join");
+        let paths = seen_paths.lock().expect("lock");
+        assert_eq!(paths.len(), 3);
+        for req_line in paths.iter() {
+            assert!(
+                req_line.starts_with("POST /kb-*,-kb-notes-*/_search"),
+                "fallback pattern must exclude longer non-allowed peer: {req_line}"
+            );
+        }
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn p1_1_router_retains_tabular_sidecars_for_search_and_splits_mixed_hybrid() {
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "jiali_kb"
+name = "JiaLi KB"
+path = "/tmp"
+prefix = "jiali-kb"
+group = "kb"
+
+[[sources]]
+key = "wechat_jiali"
+name = "WeChat JiaLi"
+path = "/tmp"
+prefix = "wechat-jiali"
+group = "kb"
+"#,
+            Path::new("p1_1.toml"),
+        )
+        .expect("cfg");
+
+        let jiali_owned = vec![
+            "jiali-kb-docs".to_string(),
+            "jiali-kb-raw".to_string(),
+            "jiali-kb-works".to_string(),
+            "jiali-kb-table-rows".to_string(),
+        ];
+        assert_eq!(
+            select_concrete_indices_for_prefix("jiali-kb", &jiali_owned, false),
+            vec![
+                "jiali-kb-docs".to_string(),
+                "jiali-kb-raw".to_string(),
+                "jiali-kb-works".to_string(),
+            ]
+        );
+        assert_eq!(
+            select_concrete_indices_for_prefix("jiali-kb", &jiali_owned, true),
+            vec!["jiali-kb-docs".to_string()]
+        );
+
+        let router = IndexRouter::from_entries(
+            cfg.endpoint.raw_url.clone(),
+            current_epoch_secs(),
+            true,
+            vec![
+                SourceRouteEntry {
+                    key: "jiali_kb".to_string(),
+                    prefix: "jiali-kb".to_string(),
+                    concrete_indices: vec![
+                        "jiali-kb-docs".to_string(),
+                        "jiali-kb-raw".to_string(),
+                        "jiali-kb-works".to_string(),
+                    ],
+                    index_fingerprints: Vec::new(),
+                    has_ast_or_code: false,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: true,
+                    symbol_hashes: Vec::new(),
+                },
+                SourceRouteEntry {
+                    key: "wechat_jiali".to_string(),
+                    prefix: "wechat-jiali".to_string(),
+                    concrete_indices: vec![
+                        "wechat-jiali-docs".to_string(),
+                        "wechat-jiali-profiles-jiali".to_string(),
+                    ],
+                    index_fingerprints: Vec::new(),
+                    has_ast_or_code: true,
+                    has_semantic_body: true,
+                    semantic_indices: vec!["wechat-jiali-docs".to_string()],
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: true,
+                    symbol_hashes: Vec::new(),
+                },
+            ],
+        );
+
+        let jiali_only: Vec<&SourceConfig> = cfg.sources.iter().take(1).collect();
+        let t_all = resolve_routed_search_targets(&cfg, &jiali_only, "all", Some(&router));
+        assert_eq!(
+            t_all.all_indices,
+            vec!["jiali-kb-docs", "jiali-kb-raw", "jiali-kb-works"]
+        );
+        assert_eq!(
+            t_all.sidecar_indices,
+            vec!["jiali-kb-raw", "jiali-kb-works"]
+        );
+        let t_docs = resolve_routed_search_targets(&cfg, &jiali_only, "docs", Some(&router));
+        assert_eq!(
+            t_docs.all_indices,
+            vec!["jiali-kb-docs", "jiali-kb-raw", "jiali-kb-works"]
+        );
+
+        let sc_info = analyze_query("漂亮真的没用吗", &cfg);
+        let sc_body = build_sidecar_wildcard_body("漂亮真的没用吗", &sc_info, 6, "all")
+            .expect("sidecar body");
+        let sc_str = sc_body.to_string();
+        assert!(sc_str.contains("*漂亮真的没用吗*"));
+        assert!(sc_str.contains("\"title\""));
+
+        // Mixed semantic (`wechat-jiali-docs`) + non-semantic sidecar (`wechat-jiali-profiles-jiali`):
+        // `scope="all"` splits semantic and BM25 legs cleanly; `scope="code"` narrows to `-docs`.
+        let wechat_only: Vec<&SourceConfig> = cfg.sources.iter().skip(1).take(1).collect();
+        let w_all = resolve_routed_search_targets(&cfg, &wechat_only, "all", Some(&router));
+        assert_eq!(w_all.sem_indices, vec!["wechat-jiali-docs"]);
+        assert_eq!(w_all.non_sem_indices, vec!["wechat-jiali-profiles-jiali"]);
+        assert_eq!(w_all.sidecar_indices, vec!["wechat-jiali-profiles-jiali"]);
+        let w_code = resolve_routed_search_targets(&cfg, &wechat_only, "code", Some(&router));
+        assert_eq!(w_code.all_indices, vec!["wechat-jiali-docs"]);
+        assert_eq!(w_code.sem_indices, vec!["wechat-jiali-docs"]);
+        assert_eq!(w_code.non_sem_indices, Vec::<String>::new());
+        assert_eq!(w_code.sidecar_indices, Vec::<String>::new());
+    }
+
+    #[test]
+    fn p1_2_transient_mapping_failure_never_locks_semantic_body_false() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = std::env::temp_dir().join(format!("kbwall_p1_2_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let cache_path = tmp.join("route_cache.json");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let fail_mapping = Arc::new(AtomicBool::new(true));
+        let mapping_calls = Arc::new(AtomicUsize::new(0));
+        let fail_srv = Arc::clone(&fail_mapping);
+        let calls_srv = Arc::clone(&mapping_calls);
+
+        // Handles 6 requests across 2 runs:
+        // Run 1 (mapping 503): /_cat/indices, /_mapping (503), POST /kb-docs/_search (hybrid OK)
+        // Run 2 (mapping 200): /_cat/indices, /_mapping (200 semantic_text), POST /kb-docs/_search (hybrid OK)
+        let srv = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                let head = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let (status, body) = if head.starts_with("GET /_cat/indices") {
+                    (
+                        "200 OK",
+                        r#"[{"index":"kb-docs","uuid":"u-1","docs.count":"3","docs.deleted":"0"}]"#
+                            .to_string(),
+                    )
+                } else if head.contains("/_mapping") {
+                    calls_srv.fetch_add(1, Ordering::SeqCst);
+                    if fail_srv.load(Ordering::SeqCst) {
+                        ("503 Service Unavailable", r#"{"error":"busy"}"#.to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "kb-docs": {
+                                    "mappings": {
+                                        "properties": {
+                                            "body": { "type": "semantic_text" }
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "200 OK",
+                        json!({
+                            "took": 1,
+                            "hits": {
+                                "total": { "value": 1, "relation": "eq" },
+                                "hits": [{
+                                    "_index": "kb-docs",
+                                    "_id": "d1",
+                                    "_score": 9.0,
+                                    "_source": { "ax_path": "a.md", "ax_format": "md", "title": "Alpha" },
+                                    "fields": { "_passage": [{ "field": "body", "start_offset": 0, "end_offset": 5, "text": "alpha" }] }
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    )
+                };
+                let http = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).expect("write");
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[[sources]]
+key = "kb"
+name = "KB"
+path = "/tmp"
+prefix = "kb"
+group = "pub"
+"#
+            ),
+            Path::new("p1_2.toml"),
+        )
+        .expect("cfg");
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+
+        // Run 1: `/_mapping` returns 503 -> entry stays `mapping_verified = false`, NOT persisted to disk,
+        // and hybrid search still succeeds instead of getting locked into `bm25_fallback`.
+        let r1 = IndexRouter::load_or_build_at(&cfg, &client, false, &cache_path).expect("r1");
+        assert!(!r1.all_mappings_verified());
+        assert!(
+            !cache_path.exists(),
+            "unverified mapping result must not be persisted to disk cache"
+        );
+        let s1 = execute_search_routed(
+            &cfg,
+            &client,
+            &SearchRequest {
+                query: "alpha",
+                target: Some("kb"),
+                group: None,
+                scope: "all",
+                include_non_default: true,
+                limit: 5,
+                mode: "hybrid",
+                max_chars: 200,
+            },
+            Some(&r1),
+        )
+        .expect("s1");
+        assert_eq!(s1.mode_used, "hybrid");
+
+        // Run 2: `/_mapping` recovers -> next load re-queries `/_mapping`, confirms semantic_text,
+        // persists verified cache, and runs `hybrid`.
+        fail_mapping.store(false, Ordering::SeqCst);
+        let r2 = IndexRouter::load_or_build_at(&cfg, &client, false, &cache_path).expect("r2");
+        assert!(r2.all_mappings_verified());
+        assert!(r2.entries.first().is_some_and(|e| e.has_semantic_body));
+        assert!(cache_path.exists());
+        let s2 = execute_search_routed(
+            &cfg,
+            &client,
+            &SearchRequest {
+                query: "alpha",
+                target: Some("kb"),
+                group: None,
+                scope: "all",
+                include_non_default: true,
+                limit: 5,
+                mode: "hybrid",
+                max_chars: 200,
+            },
+            Some(&r2),
+        )
+        .expect("s2");
+        assert_eq!(s2.mode_used, "hybrid");
+
+        srv.join().expect("join");
+        assert_eq!(
+            mapping_calls.load(Ordering::SeqCst),
+            2,
+            "/_mapping must be retried after transient failure"
+        );
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn p2_4_disk_cache_loader_rejects_tampered_cross_source_index_ownership() {
+        use std::io::Write;
+        use std::net::{Shutdown, TcpListener};
+        use std::thread;
+
+        let tmp = std::env::temp_dir().join(format!("kbwall_p2_4_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let cache_path = tmp.join("tampered_route.json");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        // Only 1 request (`GET /_cat/indices`): `private` reuses its valid verified fingerprint,
+        // while tampered `kb` is scrubbed to empty concrete indices (no `/_mapping` needed).
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let req = crate::http_loopback::drain_http_request(&mut sock);
+            let head = String::from_utf8_lossy(&req)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                head.starts_with("GET /_cat/indices"),
+                "unexpected request: {head}"
+            );
+            let body = r#"[{"index":"kb-notes-docs","uuid":"u-priv","docs.count":"1","docs.deleted":"0"}]"#;
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(http.as_bytes()).expect("write");
+            drop(sock.shutdown(Shutdown::Write));
+        });
+
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[[sources]]
+key = "kb"
+name = "Public KB"
+path = "/tmp"
+prefix = "kb"
+group = "pub"
+
+[[sources]]
+key = "private"
+name = "Private Notes"
+path = "/tmp"
+prefix = "kb-notes"
+group = "priv"
+default_included = false
+"#
+            ),
+            Path::new("p2_4.toml"),
+        )
+        .expect("cfg");
+
+        // Write a fresh disk cache tampered so `kb` lists `kb-notes-docs` (owned by `private`).
+        let tampered = CachedIndexRouterDisk {
+            version: INDEX_ROUTER_CACHE_VERSION,
+            endpoint_url: cfg.endpoint.raw_url.clone(),
+            built_at_epoch_secs: current_epoch_secs(),
+            symbols_populated: false,
+            entries: vec![
+                SourceRouteEntry {
+                    key: "kb".to_string(),
+                    prefix: "kb".to_string(),
+                    concrete_indices: vec!["kb-notes-docs".to_string()],
+                    index_fingerprints: vec![(
+                        "kb-notes-docs".to_string(),
+                        "u-priv".to_string(),
+                        1,
+                        0,
+                    )],
+                    has_ast_or_code: false,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: false,
+                    symbol_hashes: Vec::new(),
+                },
+                SourceRouteEntry {
+                    key: "private".to_string(),
+                    prefix: "kb-notes".to_string(),
+                    concrete_indices: vec!["kb-notes-docs".to_string()],
+                    index_fingerprints: vec![(
+                        "kb-notes-docs".to_string(),
+                        "u-priv".to_string(),
+                        1,
+                        0,
+                    )],
+                    has_ast_or_code: false,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: false,
+                    symbol_hashes: Vec::new(),
+                },
+            ],
+        };
+        fs::write(
+            &cache_path,
+            serde_json::to_string(&tampered).expect("encode"),
+        )
+        .expect("write tampered");
+
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let rebuilt =
+            IndexRouter::load_or_build_at(&cfg, &client, false, &cache_path).expect("rebuilt");
+        srv.join().expect("join");
+
+        let kb_entry = rebuilt.entries.first().expect("kb entry");
+        assert!(
+            kb_entry.concrete_indices.is_empty(),
+            "tampered foreign index must be stripped from kb entry: {:?}",
+            kb_entry.concrete_indices
+        );
+        let kb_only: Vec<&SourceConfig> = cfg.sources.iter().take(1).collect();
+        let targets = resolve_routed_search_targets(&cfg, &kb_only, "all", Some(&rebuilt));
+        assert_eq!(targets.all_indices, vec!["kb-*", "-kb-notes-*"]);
+
+        drop(fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn p2_5_empty_source_falls_back_individually_in_multi_source_routing() {
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "kb"
+name = "Public KB"
+path = "/tmp"
+prefix = "kb"
+group = "pub"
+
+[[sources]]
+key = "other"
+name = "Other KB"
+path = "/tmp"
+prefix = "other"
+group = "pub"
+
+[[sources]]
+key = "other_priv"
+name = "Other Private"
+path = "/tmp"
+prefix = "other-priv"
+group = "priv"
+default_included = false
+"#,
+            Path::new("p2_5.toml"),
+        )
+        .expect("cfg");
+
+        let router = IndexRouter::from_entries(
+            cfg.endpoint.raw_url.clone(),
+            current_epoch_secs(),
+            false,
+            vec![
+                SourceRouteEntry {
+                    key: "kb".to_string(),
+                    prefix: "kb".to_string(),
+                    concrete_indices: vec!["kb-docs".to_string()],
+                    index_fingerprints: Vec::new(),
+                    has_ast_or_code: true,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: false,
+                    symbol_hashes: Vec::new(),
+                },
+                SourceRouteEntry {
+                    key: "other".to_string(),
+                    prefix: "other".to_string(),
+                    concrete_indices: Vec::new(),
+                    index_fingerprints: Vec::new(),
+                    has_ast_or_code: true,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: false,
+                    symbol_hashes: Vec::new(),
+                },
+                SourceRouteEntry {
+                    key: "other_priv".to_string(),
+                    prefix: "other-priv".to_string(),
+                    concrete_indices: Vec::new(),
+                    index_fingerprints: Vec::new(),
+                    has_ast_or_code: false,
+                    has_semantic_body: false,
+                    semantic_indices: Vec::new(),
+                    mapping_state: MappingProbeState::Verified,
+                    symbols_scanned: false,
+                    symbol_hashes: Vec::new(),
+                },
+            ],
+        );
+
+        let allowed = resolve_prefixes(&cfg, None, None, false).expect("resolve");
+        assert_eq!(allowed.len(), 2);
+        let targets = resolve_routed_search_targets(&cfg, &allowed, "all", Some(&router));
+        assert_eq!(
+            targets.all_indices,
+            vec!["kb-docs", "other-*", "-other-priv-*"],
+            "empty `other` must fall back to `other-*` (excluding non-allowed `other-priv-*`) without dropping `kb-docs`"
+        );
+        assert!(targets.used_concrete);
     }
 }
