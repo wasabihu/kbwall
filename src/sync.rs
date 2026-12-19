@@ -20,8 +20,7 @@ const MAX_SYNC_JOBS: usize = 8;
 const GIT_WALK_FILE_BUDGET: usize = 10_000;
 const NON_GIT_WALK_FILE_BUDGET: usize = 25_000;
 const MAX_VOCAB_TERMS: usize = 4_000;
-const VOCAB_STRATUM_SOURCES: usize = 8;
-const VOCAB_STRATUM_FETCH_SIZE: usize = 300;
+const VOCAB_PER_SOURCE_FETCH_SIZE: usize = 400;
 
 /// Options controlling batch `sync_sources` execution.
 #[derive(Debug, Clone, Copy)]
@@ -441,13 +440,17 @@ fn metadata_mtime_ns(meta: &fs::Metadata) -> u128 {
 struct WalkExcludeMatcher {
     rel_dir_prefixes: HashSet<String>,
     any_depth_dirs: HashSet<String>,
-    file_patterns: Vec<String>,
+    basename_patterns: Vec<String>,
+    /// `(optional_static_lead_prefix, full_pattern)` for remaining multi-segment wildcard globs.
+    complex_path_patterns: Vec<(Option<String>, String)>,
 }
 
 impl WalkExcludeMatcher {
     fn new(excludes: &[String]) -> Self {
         let mut rel_dir_prefixes = HashSet::new();
-        let mut file_patterns = Vec::new();
+        let mut any_depth_dirs = HashSet::new();
+        let mut basename_patterns = Vec::new();
+        let mut complex_path_patterns = Vec::new();
 
         for raw in excludes {
             let mut pat = raw.trim().replace('\\', "/").to_ascii_lowercase();
@@ -458,6 +461,31 @@ impl WalkExcludeMatcher {
             if pat.is_empty() {
                 continue;
             }
+            if let Some(after_any) = pat.strip_prefix("**/") {
+                if !after_any.contains('/') {
+                    if !after_any.is_empty() {
+                        basename_patterns.push(after_any.to_string());
+                    }
+                    continue;
+                }
+                if let Some(any_dir) = after_any
+                    .strip_suffix("/**")
+                    .or_else(|| after_any.strip_suffix('/'))
+                {
+                    if !any_dir.is_empty()
+                        && !any_dir.contains('/')
+                        && !any_dir.contains('*')
+                        && !any_dir.contains('?')
+                    {
+                        any_depth_dirs.insert(any_dir.to_string());
+                        continue;
+                    }
+                }
+            }
+            if !pat.contains('/') {
+                basename_patterns.push(pat);
+                continue;
+            }
             if let Some(dir_prefix) = pat.strip_suffix("/**").or_else(|| pat.strip_suffix('/')) {
                 if !dir_prefix.is_empty() && !dir_prefix.contains('*') && !dir_prefix.contains('?')
                 {
@@ -465,13 +493,19 @@ impl WalkExcludeMatcher {
                     continue;
                 }
             }
-            file_patterns.push(pat);
+            let lead = pat
+                .split('/')
+                .next()
+                .filter(|seg| !seg.is_empty() && !seg.contains('*') && !seg.contains('?'))
+                .map(|seg| format!("{seg}/"));
+            complex_path_patterns.push((lead, pat));
         }
 
         Self {
             rel_dir_prefixes,
-            any_depth_dirs: HashSet::new(),
-            file_patterns,
+            any_depth_dirs,
+            basename_patterns,
+            complex_path_patterns,
         }
     }
 
@@ -554,20 +588,31 @@ impl WalkExcludeMatcher {
         if self.rel_dir_prefixes.contains(&rel_lower) {
             return true;
         }
+        if self.complex_path_patterns.is_empty() {
+            return false;
+        }
         let dir_probe = format!("{rel_lower}/__probe__");
-        self.file_patterns.iter().any(|p| {
-            p.contains('/') && crate::config::path_matches_glob(&dir_probe, &name_lower, p)
+        self.complex_path_patterns.iter().any(|(lead, pat)| {
+            lead.as_ref().is_none_or(|pref| dir_probe.starts_with(pref))
+                && crate::config::path_matches_glob(&dir_probe, &name_lower, pat)
         })
     }
 
     fn is_file_excluded(&self, file_name: &str, rel_path: &str) -> bool {
         let name_lower = file_name.to_ascii_lowercase();
-        for pat in &self.file_patterns {
-            if !pat.contains('/') {
-                if simple_wildcard_match_bytes(pat.as_bytes(), name_lower.as_bytes()) {
-                    return true;
-                }
-            } else if crate::config::path_matches_glob(rel_path, file_name, pat) {
+        for pat in &self.basename_patterns {
+            if simple_wildcard_match_bytes(pat.as_bytes(), name_lower.as_bytes()) {
+                return true;
+            }
+        }
+        if self.complex_path_patterns.is_empty() {
+            return false;
+        }
+        let rel_lower = rel_path.to_ascii_lowercase();
+        for (lead, pat) in &self.complex_path_patterns {
+            if lead.as_ref().is_none_or(|pref| rel_lower.starts_with(pref))
+                && crate::config::path_matches_glob(&rel_lower, &name_lower, pat)
+            {
                 return true;
             }
         }
@@ -830,7 +875,7 @@ fn walk_tree_stats(
     Some(stats)
 }
 
-fn resolve_git_dir(canonical_root: &Path) -> Option<(PathBuf, PathBuf)> {
+fn resolve_git_dir(canonical_root: &Path) -> Option<(PathBuf, PathBuf, Vec<u8>)> {
     let dot_git = canonical_root.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     let git_dir = if meta.is_dir() {
@@ -847,6 +892,15 @@ fn resolve_git_dir(canonical_root: &Path) -> Option<(PathBuf, PathBuf)> {
     } else {
         return None;
     };
+
+    // Require a valid readable `.git/HEAD` file (`<= 4096` bytes); stub `.git/` folders
+    // containing only `config` (no `HEAD`) return `None` and fall back cleanly to `mode:dir`.
+    let head_path = git_dir.join("HEAD");
+    let head_meta = fs::symlink_metadata(&head_path).ok()?;
+    if !head_meta.is_file() || head_meta.len() > 4096 {
+        return None;
+    }
+    let head_bytes = fs::read(&head_path).ok()?;
 
     let common_file = git_dir.join("commondir");
     let common_dir = if let Ok(cmeta) = fs::symlink_metadata(&common_file) {
@@ -869,7 +923,7 @@ fn resolve_git_dir(canonical_root: &Path) -> Option<(PathBuf, PathBuf)> {
         git_dir.clone()
     };
 
-    Some((git_dir, common_dir))
+    Some((git_dir, common_dir, head_bytes))
 }
 
 fn is_safe_relative_ref(ref_rel: &str) -> bool {
@@ -932,15 +986,9 @@ fn compute_source_fingerprint(
 
     let mut matcher = WalkExcludeMatcher::new(effective_excludes);
 
-    if let Some((git_dir, common_dir)) = resolve_git_dir(canonical_path) {
+    if let Some((git_dir, common_dir, head_bytes)) = resolve_git_dir(canonical_path) {
         hasher.update_str("mode:git");
         matcher.absorb_root_gitignore(canonical_path, &mut hasher);
-        let head_path = git_dir.join("HEAD");
-        let head_meta = fs::symlink_metadata(&head_path).ok()?;
-        if !head_meta.is_file() || head_meta.len() > 4096 {
-            return None;
-        }
-        let head_bytes = fs::read(&head_path).ok()?;
         hasher.update_bytes(&head_bytes);
 
         if let Ok(head_str) = std::str::from_utf8(&head_bytes) {
@@ -1561,20 +1609,26 @@ fn sync_sources_with_cache<'a>(
     results.into_iter().flatten().collect()
 }
 
-/// Strong Chinese conjunctions and structural particles that always delimit distinct noun phrases.
+/// Strong Chinese conjunctions, structural particles, and conversational pronouns that always
+/// delimit distinct noun phrases so colloquial headlines never pollute homophone dictionary terms.
 const CJK_STRONG_SPLIT_PARTICLES: &[char] = &[
     '的', '与', '與', '和', '及', '之', '了', '或', '并', '並', '把', '被', '让', '讓', '给', '給',
+    '我', '你', '您', '他', '她', '咱', '这', '這', '那', '哪', '啥', '谁', '誰', '吗', '嗎', '呢',
+    '吧', '啊',
 ];
 
 /// Prepositional / positional particles that delimit clauses inside long (`> 6` char) CJK runs
 /// while remaining valid inside short `2..=5` char proper nouns (e.g. `中芯国际`, `自由现金流`, `对赌协议`).
-const CJK_LONG_RUN_PARTICLES: &[char] = &['在', '对', '對', '中', '从', '從', '向', '由'];
+const CJK_LONG_RUN_PARTICLES: &[char] = &['在', '对', '對', '中', '从', '從', '向', '由', '是'];
 
-/// Generic document-title meta suffixes/prefixes trimmed from long (`>= 6` char) compounds
+/// Generic document-title meta suffixes/prefixes and colloquial quantity words trimmed/filtered
 /// so titles like `说服力与方案工作流资料` extract `说服力` and `工作流` rather than dropping or truncating.
 const GENERIC_TITLE_META_WORDS: &[&str] = &[
     "指南", "手册", "教程", "笔记", "总结", "复盘", "清单", "规范", "说明", "汇总", "模板", "目录",
-    "概览", "大纲", "讲义", "合集",
+    "概览", "大纲", "讲义", "合集", "架构", "设计", "实战", "详解", "解析", "浅析", "入门", "进阶",
+    "一个", "一個", "一份", "一件", "一句", "一下", "一些", "一种", "一種", "一次", "一场", "一場",
+    "一段", "一篇", "一套", "一天", "一年", "今天", "昨天", "明天", "什么", "什麼", "没有", "沒有",
+    "可以", "不是", "就是",
 ];
 
 fn is_skip_or_meta_word(word: &str, skip_set: &HashSet<&str>) -> bool {
@@ -1729,16 +1783,62 @@ fn push_valid_term(
     }
 }
 
+const COLLOQUIAL_CLASSIFIER_PREFIXES: &[&str] = &[
+    "一个", "一個", "一份", "一件", "一句", "一些", "一种", "一種", "一次", "一场", "一場", "一段",
+    "一篇", "一套",
+];
+
+fn strip_colloquial_classifiers(mut chars: &[char]) -> &[char] {
+    while chars.len() >= 4 {
+        if let Some(head2) = chars.get(..2) {
+            let head_str: String = head2.iter().copied().collect();
+            if COLLOQUIAL_CLASSIFIER_PREFIXES.contains(&head_str.as_str()) {
+                if let Some(rest) = chars.get(2..) {
+                    chars = rest;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    chars
+}
+
 fn emit_clean_clause(
     clause_chars: &[char],
     skip_set: &HashSet<&str>,
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
+    let clause_chars = strip_colloquial_classifiers(strip_statutory_prefixes(clause_chars));
     let raw_len = clause_chars.len();
     if raw_len < 2 {
         return;
     }
+
+    // Split on 2-char prepositional/conjunctive connectors (`关于`, `基于`, `面向`, `针对`, `审理`, `以及`, ...)
+    // whenever the clause has >= 5 chars.
+    if raw_len >= 5 {
+        for pos in 0..=raw_len.saturating_sub(2) {
+            if let Some(pair) = clause_chars.get(pos..pos + 2) {
+                let pair_str: String = pair.iter().copied().collect();
+                if CJK_TWO_CHAR_CONNECTORS.contains(&pair_str.as_str()) {
+                    if let Some(left) = clause_chars.get(..pos) {
+                        if left.len() >= 2 {
+                            emit_clean_clause(left, skip_set, out, seen);
+                        }
+                    }
+                    if let Some(right) = clause_chars.get(pos + 2..) {
+                        if right.len() >= 2 {
+                            emit_clean_clause(right, skip_set, out, seen);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     if (2..=6).contains(&raw_len) {
         if raw_len >= 5 {
             if let Some(suffix2) = clause_chars.get(raw_len - 2..) {
@@ -1784,18 +1884,127 @@ fn emit_clean_clause(
     emit_long_subpiece(trimmed, skip_set, out, seen);
 }
 
+/// Administrative / statutory prefixes and 2-char prepositional connectors stripped/split on
+/// long (`> 6` char) CJK runs so statutes and long headings yield clean `2..=6` char domain terms.
+const STATUTORY_ADMIN_PREFIXES: &[&str] = &[
+    "中华人民共和国",
+    "最高人民法院",
+    "最高人民检察院",
+    "国务院办公厅",
+    "广东省",
+    "广州市",
+    "深圳市",
+    "北京市",
+    "上海市",
+];
+
+const CJK_TWO_CHAR_CONNECTORS: &[&str] = &[
+    "关于", "關於", "基于", "基於", "面向", "针对", "針對", "围绕", "圍繞", "通过", "通過", "利用",
+    "结合", "結合", "以及", "或者", "还是", "還是", "如何", "怎么", "怎麼", "怎样", "怎樣", "为何",
+    "為何", "审理", "審理", "印发", "印發",
+];
+
+fn is_strong_particle_split(chars: &[char], idx: usize) -> bool {
+    let Some(&ch) = chars.get(idx) else {
+        return false;
+    };
+    if !CJK_STRONG_SPLIT_PARTICLES.contains(&ch) {
+        return false;
+    }
+    if ch == '和' {
+        let prev = idx.checked_sub(1).and_then(|p| chars.get(p)).copied();
+        let next = chars.get(idx + 1).copied();
+        if (prev == Some('共') && matches!(next, Some('国' | '國')))
+            || prev == Some('中')
+            || matches!(next, Some('解' | '平' | '谐' | '諧'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_statutory_prefixes(mut chars: &[char]) -> &[char] {
+    while chars.len() > 6 {
+        let mut stripped = false;
+        for pref in STATUTORY_ADMIN_PREFIXES {
+            let plen = pref.chars().count();
+            if chars.len() >= plen + 2 {
+                if let Some(head) = chars.get(..plen) {
+                    let head_str: String = head.iter().copied().collect();
+                    if head_str == *pref {
+                        if let Some(rest) = chars.get(plen..) {
+                            chars = rest;
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    chars
+}
+
 fn emit_long_subpiece(
     sub_chars: &[char],
     skip_set: &HashSet<&str>,
     out: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
-    let trimmed = trim_generic_affixes(sub_chars, skip_set);
+    let deprefixed = strip_statutory_prefixes(sub_chars);
+    let trimmed = trim_generic_affixes(deprefixed, skip_set);
     let len = trimmed.len();
     if (2..=6).contains(&len) {
-        let term: String = trimmed.iter().copied().collect();
-        if !is_skip_or_meta_word(&term, skip_set) && seen.insert(term.clone()) {
-            out.push(term);
+        push_valid_term(trimmed, skip_set, out, seen);
+        return;
+    }
+    if len < 2 {
+        return;
+    }
+
+    // Split on 2-char prepositional/conjunctive connectors (`关于`, `基于`, `面向`, `针对`, `以及`, ...).
+    for pos in 0..=len.saturating_sub(2) {
+        if let Some(pair) = trimmed.get(pos..pos + 2) {
+            let pair_str: String = pair.iter().copied().collect();
+            if CJK_TWO_CHAR_CONNECTORS.contains(&pair_str.as_str()) {
+                if let Some(left) = trimmed.get(..pos) {
+                    if left.len() >= 2 {
+                        emit_long_subpiece(left, skip_set, out, seen);
+                    }
+                }
+                if let Some(right) = trimmed.get(pos + 2..) {
+                    if right.len() >= 2 {
+                        emit_long_subpiece(right, skip_set, out, seen);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    // Attributive 3-char prefix (`生成式...`, `结构化...`, `确定性...`, `分布式...`) on >= 7-char compounds.
+    if len >= 7
+        && trimmed
+            .get(2)
+            .copied()
+            .is_some_and(|c| matches!(c, '式' | '化' | '性' | '型' | '级' | '級' | '类' | '類'))
+    {
+        if let (Some(left), Some(right)) = (trimmed.get(..3), trimmed.get(3..)) {
+            push_valid_term(left, skip_set, out, seen);
+            emit_clean_clause(right, skip_set, out, seen);
+        }
+        return;
+    }
+
+    // Clean 7-char compound (`4 + 3` modifier + noun head like `企业微信行动卡` / `应收账款周转率`).
+    if len == 7 {
+        if let (Some(left), Some(right)) = (trimmed.get(..4), trimmed.get(4..)) {
+            push_valid_term(left, skip_set, out, seen);
+            push_valid_term(right, skip_set, out, seen);
         }
         return;
     }
@@ -1803,38 +2012,22 @@ fn emit_long_subpiece(
     // Clean 8-character Chinese technical/financial compound (ABCD + EFGH), e.g. `机构研报四色审计`.
     if len == 8 {
         if let (Some(left), Some(right)) = (trimmed.get(..4), trimmed.get(4..)) {
-            for half in [left, right] {
-                let term: String = half.iter().copied().collect();
-                if !is_skip_or_meta_word(&term, skip_set) && seen.insert(term.clone()) {
-                    out.push(term);
-                }
-            }
+            push_valid_term(left, skip_set, out, seen);
+            push_valid_term(right, skip_set, out, seen);
         }
         return;
     }
 
-    // Check if an internal 2-char generic word separates two 2..=6 char domain terms.
-    if (7..=14).contains(&len) {
+    // Check if an internal 2-char generic word separates two domain terms.
+    if (7..=16).contains(&len) {
         for pos in 2..=len.saturating_sub(4) {
             if let Some(mid) = trimmed.get(pos..pos + 2) {
                 let mid_str: String = mid.iter().copied().collect();
                 if is_skip_or_meta_word(&mid_str, skip_set) {
                     if let (Some(left), Some(right)) = (trimmed.get(..pos), trimmed.get(pos + 2..))
                     {
-                        let l_trim = trim_generic_affixes(left, skip_set);
-                        let r_trim = trim_generic_affixes(right, skip_set);
-                        if (2..=6).contains(&l_trim.len()) {
-                            let lt: String = l_trim.iter().copied().collect();
-                            if !is_skip_or_meta_word(&lt, skip_set) && seen.insert(lt.clone()) {
-                                out.push(lt);
-                            }
-                        }
-                        if (2..=6).contains(&r_trim.len()) {
-                            let rt: String = r_trim.iter().copied().collect();
-                            if !is_skip_or_meta_word(&rt, skip_set) && seen.insert(rt.clone()) {
-                                out.push(rt);
-                            }
-                        }
+                        emit_long_subpiece(left, skip_set, out, seen);
+                        emit_long_subpiece(right, skip_set, out, seen);
                     }
                     return;
                 }
@@ -1856,8 +2049,8 @@ pub(crate) fn extract_natural_vocab_terms(text: &str) -> Vec<String> {
             if run_buf.len() >= 2 {
                 // If the entire short run (2..=4 chars) contains no strong particle, emit directly.
                 let mut start = 0usize;
-                for (idx, ch) in run_buf.iter().enumerate() {
-                    if CJK_STRONG_SPLIT_PARTICLES.contains(ch) {
+                for idx in 0..run_buf.len() {
+                    if is_strong_particle_split(run_buf, idx) {
                         if let Some(clause) = run_buf.get(start..idx) {
                             emit_clean_clause(clause, &skip_set, out_vec, seen_set);
                         }
@@ -1897,7 +2090,8 @@ fn collect_terms_from_json_field(field_val: &Value, sink: &mut Vec<String>) {
 }
 
 /// Refresh the optional local CJK homophone vocabulary file from configured source names
-/// and stratified batches of indexed document `title` and `headings` fields (up to 4,000 terms).
+/// and per-source stratified queries of indexed `title`, `headings`, `section`, and `ax_path`
+/// fields (up to 4,000 terms).
 pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
     let Some(ref vocab_path) = cfg.vocab_file else {
         return;
@@ -1909,10 +2103,8 @@ pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
     // Bucket 0 holds configured source name terms; buckets 1..=N hold per-source stratified terms.
     let mut buckets: Vec<Vec<String>> = vec![Vec::new(); cfg.sources.len() + 1];
     let mut bucket_seen: Vec<HashSet<String>> = vec![HashSet::new(); cfg.sources.len() + 1];
-    let mut key_to_bucket: HashMap<&str, usize> = HashMap::with_capacity(cfg.sources.len());
 
-    for (idx, src) in cfg.sources.iter().enumerate() {
-        key_to_bucket.insert(src.key.as_str(), idx + 1);
+    for src in &cfg.sources {
         for term in extract_natural_vocab_terms(&src.name) {
             if let (Some(b), Some(bs)) = (buckets.get_mut(0), bucket_seen.get_mut(0)) {
                 if bs.insert(term.clone()) {
@@ -1922,56 +2114,106 @@ pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
         }
     }
 
-    let mut any_http_ok = false;
-    for chunk in cfg.sources.chunks(VOCAB_STRATUM_SOURCES) {
-        let patterns: Vec<String> = chunk.iter().map(|s| format!("{}-*", s.prefix)).collect();
-        if patterns.is_empty() {
-            continue;
-        }
-        let path = format!(
-            "/{}/_search?strict_unknown_fields=false&ignore_unavailable=true",
-            patterns.join(",")
-        );
-        let body = json!({
-            "size": VOCAB_STRATUM_FETCH_SIZE,
-            "_source": ["title", "headings"],
-            "query": { "match_all": {} }
-        });
-        let Ok(resp) = client.post_search_json(&path, &body, Duration::from_secs(10)) else {
-            continue;
-        };
-        any_http_ok = true;
-        let fallback_bucket = chunk
-            .first()
-            .and_then(|s| key_to_bucket.get(s.key.as_str()).copied())
-            .unwrap_or(0);
+    let body = json!({
+        "size": VOCAB_PER_SOURCE_FETCH_SIZE,
+        "_source": ["title", "headings", "section", "ax_path", "path"],
+        "query": { "match_all": {} }
+    });
 
-        if let Some(hits) = resp.pointer("/hits/hits").and_then(Value::as_array) {
-            let mut doc_terms = Vec::new();
-            for h in hits {
-                let bucket_idx = h
-                    .get("_index")
-                    .and_then(Value::as_str)
-                    .and_then(|idx_name| cfg.match_index_owner(idx_name))
-                    .and_then(|owner| key_to_bucket.get(owner.key.as_str()).copied())
-                    .unwrap_or(fallback_bucket);
+    let worker_count = DEFAULT_SYNC_JOBS.min(cfg.sources.len()).max(1);
+    let cursor = AtomicUsize::new(0);
+    let per_source_results: Mutex<Vec<(usize, bool, Vec<String>)>> =
+        Mutex::new(Vec::with_capacity(cfg.sources.len()));
 
-                doc_terms.clear();
-                if let Some(title_val) = h.pointer("/_source/title") {
-                    collect_terms_from_json_field(title_val, &mut doc_terms);
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            let body_ref = &body;
+            let cursor_ref = &cursor;
+            let results_ref = &per_source_results;
+            s.spawn(move || loop {
+                let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                let Some(src) = cfg.sources.get(idx) else {
+                    break;
+                };
+                let bucket_idx = idx + 1;
+                // Prefer `{prefix}-docs` first so tabular sidecars (`{prefix}-2..10` sorting before `-docs`
+                // in ASCII) never crowd out prose/code documents; fall back to `{prefix}-*` only if empty.
+                let docs_path = format!(
+                    "/{}-docs/_search?strict_unknown_fields=false&ignore_unavailable=true",
+                    src.prefix
+                );
+                let mut resp_opt = client
+                    .post_search_json(&docs_path, body_ref, Duration::from_secs(5))
+                    .ok();
+                let docs_empty = resp_opt
+                    .as_ref()
+                    .and_then(|r| r.pointer("/hits/hits"))
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
+                if docs_empty {
+                    let wild_path = format!(
+                        "/{}-*/_search?strict_unknown_fields=false&ignore_unavailable=true",
+                        src.prefix
+                    );
+                    if let Ok(fallback_resp) =
+                        client.post_search_json(&wild_path, body_ref, Duration::from_secs(5))
+                    {
+                        resp_opt = Some(fallback_resp);
+                    }
                 }
-                if let Some(headings_val) = h.pointer("/_source/headings") {
-                    collect_terms_from_json_field(headings_val, &mut doc_terms);
-                }
 
-                if let (Some(b), Some(bs)) =
-                    (buckets.get_mut(bucket_idx), bucket_seen.get_mut(bucket_idx))
-                {
-                    for term in &doc_terms {
-                        if bs.insert(term.clone()) {
-                            b.push(term.clone());
+                let Some(resp) = resp_opt else {
+                    continue;
+                };
+
+                let mut unique_terms: Vec<String> = Vec::new();
+                let mut local_seen: HashSet<String> = HashSet::new();
+                if let Some(hits) = resp.pointer("/hits/hits").and_then(Value::as_array) {
+                    let mut seen_strings: HashSet<String> = HashSet::new();
+                    let mut doc_terms: Vec<String> = Vec::new();
+                    for h in hits {
+                        doc_terms.clear();
+                        for ptr in [
+                            "/_source/title",
+                            "/_source/headings",
+                            "/_source/section",
+                            "/_source/ax_path",
+                            "/_source/path",
+                        ] {
+                            if let Some(val) = h.pointer(ptr) {
+                                if let Value::String(s_val) = val {
+                                    if !s_val.is_empty() && seen_strings.insert(s_val.clone()) {
+                                        doc_terms.extend(extract_natural_vocab_terms(s_val));
+                                    }
+                                } else {
+                                    collect_terms_from_json_field(val, &mut doc_terms);
+                                }
+                            }
+                        }
+                        for term in &doc_terms {
+                            if local_seen.insert(term.clone()) {
+                                unique_terms.push(term.clone());
+                            }
                         }
                     }
+                }
+                if let Ok(mut guard) = results_ref.lock() {
+                    guard.push((bucket_idx, true, unique_terms));
+                }
+            });
+        }
+    });
+
+    let mut any_http_ok = false;
+    for (bucket_idx, ok_flag, terms) in per_source_results.into_inner().unwrap_or_default() {
+        if ok_flag {
+            any_http_ok = true;
+        }
+        if let (Some(b), Some(bs)) = (buckets.get_mut(bucket_idx), bucket_seen.get_mut(bucket_idx))
+        {
+            for term in terms {
+                if bs.insert(term.clone()) {
+                    b.push(term);
                 }
             }
         }
@@ -2593,7 +2835,13 @@ group = "general"
         assert!(t4.contains(&"企业微信".to_string()), "got: {t4:?}");
         assert!(t4.contains(&"反向代理".to_string()), "got: {t4:?}");
 
-        // End-to-end `refresh_vocab_cache` test over mock loopback server with `title` + `headings`.
+        let t5 =
+            extract_natural_vocab_terms("中华人民共和国民法典与最高人民法院关于审理公司纠纷的规定");
+        assert!(t5.contains(&"民法典".to_string()), "got: {t5:?}");
+        assert!(t5.contains(&"公司纠纷".to_string()), "got: {t5:?}");
+
+        // End-to-end `refresh_vocab_cache` test over mock loopback server with per-source
+        // `{prefix}-docs` requests covering `title`, `headings`, and `ax_path`.
         let base = env::temp_dir().join(format!("kbwall_vocab_{}", std::process::id()));
         drop(fs::remove_dir_all(&base));
         fs::create_dir_all(&base).expect("create vocab temp dir");
@@ -2602,24 +2850,31 @@ group = "general"
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind vocab mock");
         let port = listener.local_addr().expect("local addr").port();
         let srv = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().expect("accept vocab search");
-            let req = String::from_utf8_lossy(&drain_http_request(&mut sock)).to_string();
-            assert!(
-                req.contains("\"headings\""),
-                "vocab search must request headings in _source: {req}"
-            );
-            let body = r#"{"hits":{"hits":[
-                {"_index":"fin-docs","_source":{"title":"财报真值与机构研报四色审计","headings":["商誉减值测试","自由现金流与折现模型"]}},
-                {"_index":"aikb-docs","_source":{"title":"说服力与方案工作流资料","headings":"只读检索守卫与知识库防火墙"}}
-            ]}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            sock.write_all(resp.as_bytes()).expect("write vocab resp");
-            sock.flush().expect("flush vocab resp");
-            drop(sock.shutdown(Shutdown::Write));
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().expect("accept vocab search");
+                let req = String::from_utf8_lossy(&drain_http_request(&mut sock)).to_string();
+                assert!(
+                    req.contains("\"headings\"") && req.contains("\"ax_path\""),
+                    "vocab search must request headings and ax_path in _source: {req}"
+                );
+                let body = if idx == 0 {
+                    r#"{"hits":{"hits":[
+                        {"_index":"fin-docs","_source":{"title":"财报真值与机构研报四色审计","headings":["商誉减值测试","自由现金流与折现模型"],"ax_path":"reports/2026_股东应占溢利复盘.md"}}
+                    ]}}"#
+                } else {
+                    r#"{"hits":{"hits":[
+                        {"_index":"aikb-docs","_source":{"title":"说服力与方案工作流资料","headings":"只读检索守卫与知识库防火墙","ax_path":"docs/ai/生成式人工智能架构.md"}}
+                    ]}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).expect("write vocab resp");
+                sock.flush().expect("flush vocab resp");
+                drop(sock.shutdown(Shutdown::Write));
+            }
         });
 
         let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
@@ -2671,6 +2926,9 @@ group = "general"
             "自由现金流",
             "只读检索守卫",
             "知识库防火墙",
+            "股东应占溢利",
+            "生成式",
+            "人工智能",
         ] {
             if expected.chars().count() <= 6 {
                 assert!(
@@ -2771,6 +3029,59 @@ group = "code"
             walk_tree_stats(&big_dir, &matcher, false, 3, false).map(|s| s.file_count),
             Some(3),
             "bounded Git walk must cap deterministically at max_files"
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn headless_stub_git_dir_falls_back_to_dir_fingerprint_instead_of_none() {
+        let base = env::temp_dir().join(format!("kbwall_headless_git_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        // Reproduce a headless stub `.git` directory containing only `config` (no `HEAD`).
+        fs::create_dir_all(base.join(".git")).expect("create headless .git");
+        fs::write(
+            base.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .expect("write .git/config");
+        fs::write(base.join("index.md"), "# Knowledge Base v1\n").expect("write index.md");
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "ai_kb"
+name = "AI 知识库"
+path = "{}"
+prefix = "aikb"
+group = "general"
+"#,
+                esc(&base),
+            ),
+            Path::new("headless_git.toml"),
+        )
+        .expect("parse headless git config");
+
+        let src = cfg.sources.first().expect("ai_kb source");
+        let canon = fs::canonicalize(&base).expect("canon headless base");
+        let eff = collect_effective_sync_excludes(&cfg, src);
+
+        let fp1 = compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff)
+            .expect("headless .git directory must fall back to mode:dir fingerprint");
+        assert!(fp1.starts_with("v1:"));
+
+        fs::write(base.join("index.md"), "# Knowledge Base v2 (updated)\n")
+            .expect("update index.md");
+        let fp2 = compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff)
+            .expect("fp2 after edit");
+        assert_ne!(
+            fp1, fp2,
+            "mode:dir fallback must still detect file edits inside headless-.git folder"
         );
 
         drop(fs::remove_dir_all(&base));
