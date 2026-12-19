@@ -1,12 +1,16 @@
-use crate::config::KbConfig;
+use crate::config::{ConfigWatcher, KbConfig};
 use crate::http_loopback::ReadOnlyHttpClient;
 use crate::query::{
-    execute_def, execute_search, fetch_status, format_def_text, format_search_text,
-    format_status_text, DefRequest, SearchRequest,
+    execute_def_batch, execute_search_batch, fetch_status, fetch_status_fast,
+    format_def_batch_text, format_search_text, format_status_text, DefRequest, EngineStatus,
+    IndexRouter, SearchRequest, MAX_BATCH_QUERIES, MAX_BATCH_SYMBOLS,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+const MCP_STATUS_CACHE_TTL: Duration = Duration::from_secs(3);
 
 const SERVER_NAME: &str = "kbwall";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -44,6 +48,11 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search keywords (any language; spaces separate multiple terms)" },
+                    "queries": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional batch of 1-6 search queries executed concurrently and fused via Reciprocal Rank Fusion (RRF); may be used with or instead of 'query'"
+                    },
                     "scope": {
                         "type": "string",
                         "enum": ["docs", "code", "all"],
@@ -66,9 +75,12 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                         "type": "string",
                         "enum": ["bm25", "hybrid"],
                         "description": "Retrieval mode (default: bm25; hybrid auto-falls back to bm25 if engine lacks vectors)"
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "Optional surrounding file lines (0-25, default 0) attached per hit via kb_read security confinement while preserving cite: xerj://"
                     }
-                },
-                "required": ["query"]
+                }
             },
             "annotations": {
                 "title": "Search local knowledge bases",
@@ -87,6 +99,11 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                     "symbol": {
                         "type": "string",
                         "description": "Symbol identifier (e.g. 'build_autoindex_cmd', 'KbConfig::parse_toml') or short capability phrase"
+                    },
+                    "symbols": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional batch of 1-8 symbol identifiers resolved concurrently; may be used with or instead of 'symbol'"
                     },
                     "kind": {
                         "type": "string",
@@ -109,8 +126,7 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
                         "type": "integer",
                         "description": "Max definitions to return after location deduplication (1-20, default 5)"
                     }
-                },
-                "required": ["symbol"]
+                }
             },
             "annotations": {
                 "title": "Look up symbol definitions in indexed codebases",
@@ -163,10 +179,125 @@ pub(crate) fn tools_manifest(cfg: &KbConfig) -> Value {
     Value::Array(tools)
 }
 
+struct McpRuntimeState {
+    watcher: ConfigWatcher,
+    last_gen: u64,
+    client: ReadOnlyHttpClient,
+    router: Option<IndexRouter>,
+    status_cache: Option<(Instant, EngineStatus)>,
+    enable_router: bool,
+}
+
+impl McpRuntimeState {
+    fn new(cfg: KbConfig, enable_router: bool) -> Self {
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let watcher = ConfigWatcher::new(cfg);
+        let last_gen = watcher.generation();
+        Self {
+            watcher,
+            last_gen,
+            client,
+            router: None,
+            status_cache: None,
+            enable_router,
+        }
+    }
+
+    fn refresh_config(&mut self) {
+        let _ = self.watcher.get_or_reload();
+        let gen = self.watcher.generation();
+        if gen != self.last_gen {
+            self.last_gen = gen;
+            self.router = None;
+            self.status_cache = None;
+            self.client = ReadOnlyHttpClient::new(self.watcher.current().endpoint.clone());
+        }
+    }
+
+    fn ensure_router(&mut self, need_symbols: bool) {
+        if !self.enable_router {
+            return;
+        }
+        let cfg = self.watcher.current();
+        let fresh = self
+            .router
+            .as_ref()
+            .is_some_and(|r| r.is_fresh_for(cfg, need_symbols));
+        if !fresh {
+            self.router = IndexRouter::load_or_build(cfg, &self.client, need_symbols);
+        }
+    }
+
+    fn cached_or_fresh_status(&mut self) -> EngineStatus {
+        if let Some((ts, ref cached)) = self.status_cache {
+            if ts.elapsed() < MCP_STATUS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+        let cfg = self.watcher.current();
+        let st = fetch_status_fast(cfg, &self.client);
+        self.status_cache = Some((Instant::now(), st.clone()));
+        st
+    }
+}
+
+fn collect_batch_strings(
+    args: &Value,
+    single_key: &str,
+    batch_key: &str,
+    max_items: usize,
+) -> Result<Vec<String>, String> {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(s) = args
+        .get(single_key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        items.push(s.to_string());
+    }
+    if let Some(val) = args.get(batch_key) {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| format!("Parameter '{batch_key}' must be an array of strings"))?;
+        for entry in arr {
+            let s = entry
+                .as_str()
+                .ok_or_else(|| format!("Every element of '{batch_key}' must be a string"))?
+                .trim();
+            if !s.is_empty() && !items.iter().any(|existing| existing == s) {
+                items.push(s.to_string());
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err(format!(
+            "Missing required non-empty parameter '{single_key}' (or '{batch_key}')"
+        ));
+    }
+    if items.len() > max_items {
+        return Err(format!(
+            "Parameter '{batch_key}' exceeds maximum batch size of {max_items}"
+        ));
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
 pub(crate) fn handle_jsonrpc_message(
     msg: &Value,
     cfg: &KbConfig,
     client: &ReadOnlyHttpClient,
+) -> Option<Value> {
+    handle_jsonrpc_with_router(msg, cfg, client, None, None)
+}
+
+fn handle_jsonrpc_with_router(
+    msg: &Value,
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    router: Option<&IndexRouter>,
+    cached_status: Option<EngineStatus>,
 ) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     // Notifications (no id) must not produce a reply.
@@ -221,10 +352,11 @@ pub(crate) fn handle_jsonrpc_message(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let (text, is_error) = match dispatch_tool(name, &args, cfg, client) {
-                Ok(t) => (t, false),
-                Err(e) => (e, true),
-            };
+            let (text, is_error) =
+                match dispatch_tool(name, &args, cfg, client, router, cached_status) {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                };
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -250,15 +382,12 @@ fn dispatch_tool(
     args: &Value,
     cfg: &KbConfig,
     client: &ReadOnlyHttpClient,
+    router: Option<&IndexRouter>,
+    cached_status: Option<EngineStatus>,
 ) -> Result<String, String> {
     match name {
         "kb_search" => {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Missing required non-empty parameter 'query'".to_string())?;
+            let queries = collect_batch_strings(args, "query", "queries", MAX_BATCH_QUERIES)?;
             let scope = args
                 .get("scope")
                 .and_then(Value::as_str)
@@ -281,13 +410,19 @@ fn dispatch_tool(
                 "hybrid" => "hybrid",
                 _ => "bm25",
             };
+            let context_lines = args
+                .get("context_lines")
+                .and_then(Value::as_u64)
+                .map_or(0, |v| v.min(25) as usize);
             let include_non_default = group.is_some() || target.is_some();
+            let first_q = queries.first().map_or("", String::as_str);
 
-            let resp = execute_search(
+            let resp = execute_search_batch(
                 cfg,
                 client,
+                &queries,
                 &SearchRequest {
-                    query,
+                    query: first_q,
                     target,
                     group,
                     scope,
@@ -296,16 +431,13 @@ fn dispatch_tool(
                     mode,
                     max_chars: 320,
                 },
+                context_lines,
+                router,
             )?;
             Ok(format_search_text(&resp))
         }
         "kb_def" => {
-            let symbol = args
-                .get("symbol")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Missing required non-empty parameter 'symbol'".to_string())?;
+            let symbols = collect_batch_strings(args, "symbol", "symbols", MAX_BATCH_SYMBOLS)?;
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
@@ -331,12 +463,14 @@ fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .map_or(5, |v| v.clamp(1, 20) as usize);
             let include_non_default = group.is_some() || target.is_some();
+            let first_sym = symbols.first().map_or("", String::as_str);
 
-            let resp = execute_def(
+            let resps = execute_def_batch(
                 cfg,
                 client,
+                &symbols,
                 &DefRequest {
-                    symbol,
+                    symbol: first_sym,
                     kind,
                     lang,
                     target,
@@ -344,11 +478,12 @@ fn dispatch_tool(
                     include_non_default,
                     limit,
                 },
+                router,
             )?;
-            Ok(format_def_text(&resp))
+            Ok(format_def_batch_text(&resps))
         }
         "kb_status" => {
-            let st = fetch_status(cfg, client);
+            let st = cached_status.unwrap_or_else(|| fetch_status(cfg, client));
             Ok(format_status_text(&st))
         }
         "kb_read" => {
@@ -514,11 +649,10 @@ fn write_frame<W: Write>(out: &mut W, fmt: FrameFormat, encoded: &str) -> io::Re
     out.flush()
 }
 
-fn serve_io<R: BufRead, W: Write>(
+fn serve_io_watched<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
-    cfg: &KbConfig,
-    client: &ReadOnlyHttpClient,
+    state: &mut McpRuntimeState,
 ) {
     loop {
         match read_next_frame(reader) {
@@ -539,7 +673,30 @@ fn serve_io<R: BufRead, W: Write>(
                         continue;
                     }
                 };
-                if let Some(resp) = handle_jsonrpc_message(&msg, cfg, client) {
+                state.refresh_config();
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let tool_name = msg
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let cached_status = if method == "tools/call" && tool_name == "kb_status" {
+                    Some(state.cached_or_fresh_status())
+                } else {
+                    if method == "tools/call" && tool_name == "kb_search" {
+                        state.ensure_router(false);
+                    } else if method == "tools/call" && tool_name == "kb_def" {
+                        state.ensure_router(true);
+                    }
+                    None
+                };
+                let cfg = state.watcher.current();
+                if let Some(resp) = handle_jsonrpc_with_router(
+                    &msg,
+                    cfg,
+                    &state.client,
+                    state.router.as_ref(),
+                    cached_status,
+                ) {
                     if let Ok(encoded) = serde_json::to_string(&resp) {
                         if write_frame(out, fmt, &encoded).is_err() {
                             break;
@@ -565,13 +722,24 @@ fn serve_io<R: BufRead, W: Write>(
     }
 }
 
+#[cfg(test)]
+fn serve_io<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    cfg: &KbConfig,
+    _client: &ReadOnlyHttpClient,
+) {
+    let mut state = McpRuntimeState::new(cfg.clone(), false);
+    serve_io_watched(reader, out, &mut state);
+}
+
 pub(crate) fn run_stdio_server(cfg: &KbConfig) -> i32 {
-    let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+    let mut state = McpRuntimeState::new(cfg.clone(), true);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut out = io::BufWriter::new(stdout.lock());
-    serve_io(&mut reader, &mut out, cfg, &client);
+    serve_io_watched(&mut reader, &mut out, &mut state);
     0
 }
 
@@ -1368,5 +1536,239 @@ default_included = false
         assert!(!t3.contains("ant-api03"), "got:\n{t3}");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_batch_queries_symbols_context_lines_and_hot_reload_fail_closed() {
+        use std::net::{Shutdown, TcpListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = env::temp_dir().join(format!("kbwall_mcp_p1_{}", std::process::id()));
+        drop(fs::remove_dir_all(&tmp));
+        fs::create_dir_all(&tmp).unwrap();
+        let src_dir = tmp.join("repo");
+        fs::create_dir_all(&src_dir).unwrap();
+        let safe_rs = src_dir.join("lib.rs");
+        fs::write(
+            &safe_rs,
+            "// header\npub fn alpha() -> u32 {\n    42\n}\n// footer\n",
+        )
+        .unwrap();
+        let secret_env = src_dir.join(".env");
+        fs::write(&secret_env, "SECRET_TOKEN=never_leak\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status_hits = Arc::new(AtomicUsize::new(0));
+        let status_hits_srv = Arc::clone(&status_hits);
+
+        // Mock loopback handles:
+        // - 2 concurrent batch `kb_search` requests + 2 concurrent batch `kb_def` requests + 1 `kb_status` request
+        let srv = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = crate::http_loopback::drain_http_request(&mut sock);
+                let req_str = String::from_utf8_lossy(&req);
+                let body = if req_str.starts_with("GET /_cat/indices") {
+                    status_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"[{"index":"kb-repo-docs","docs.count":"17"}]"#.to_string()
+                } else {
+                    json!({
+                        "took": 1,
+                        "hits": {
+                            "total": { "value": 1, "relation": "eq" },
+                            "hits": [{
+                                "_index": "kb-repo-docs",
+                                "_id": "doc-alpha",
+                                "_score": 15.0,
+                                "_source": {
+                                    "ax_path": "lib.rs",
+                                    "ax_format": "rs",
+                                    "ax_locator": "code:2:alpha",
+                                    "title": "alpha",
+                                    "name": "alpha",
+                                    "kind": "function",
+                                    "language": "rust",
+                                    "start_line": 2,
+                                    "end_line": 4,
+                                    "code": "pub fn alpha() -> u32"
+                                },
+                                "fields": {
+                                    "_passage": [{
+                                        "field": "code",
+                                        "start_offset": 0,
+                                        "end_offset": 21,
+                                        "text": "pub fn alpha() -> u32"
+                                    }]
+                                }
+                            }]
+                        }
+                    })
+                    .to_string()
+                };
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).unwrap();
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let cfg_path = tmp.join("kb.toml");
+        let write_toml = |allow_read: bool, extra: &str| {
+            let content = format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[security]
+allow_passage_read = {allow_read}
+
+[[sources]]
+key = "repo"
+name = "Repo"
+path = "{}"
+prefix = "kb-repo"
+{extra}
+"#,
+                src_dir.display().to_string().replace('\\', "\\\\")
+            );
+            fs::write(&cfg_path, content).unwrap();
+        };
+        write_toml(true, "");
+
+        let initial_cfg = KbConfig::load_from_path(&cfg_path).unwrap();
+        let client = ReadOnlyHttpClient::new(initial_cfg.endpoint.clone());
+
+        // 1) Batch `queries: ["alpha", "alpha u32"]` + `context_lines: 1` fuses via RRF, attaches context, preserves `cite: xerj://`.
+        let search_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_search",
+                    "arguments": {
+                        "queries": ["alpha", "alpha u32"],
+                        "scope": "code",
+                        "context_lines": 1
+                    }
+                }
+            }),
+            &initial_cfg,
+            &client,
+        )
+        .unwrap();
+        let search_txt = search_resp
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(search_txt.contains("cite: xerj://kb-repo-docs/doc-alpha#b=0-21&f=code"));
+        assert!(search_txt.contains("context:"));
+        assert!(search_txt.contains("1 | // header"));
+        assert!(search_txt.contains("3 |     42"));
+
+        // 2) Batch `symbols: ["alpha", "Repo::alpha"]` resolves concurrently.
+        let def_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "kb_def",
+                    "arguments": {
+                        "symbols": ["alpha", "Repo::alpha"]
+                    }
+                }
+            }),
+            &initial_cfg,
+            &client,
+        )
+        .unwrap();
+        let def_txt = def_resp
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(def_txt.contains("=== Symbol: alpha ==="));
+        assert!(def_txt.contains("=== Symbol: Repo::alpha ==="));
+
+        // 3) `serve_io_watched`: 3s TTL `kb_status` cache + live `ConfigWatcher` hot-reload + fail-closed invalid config!
+        let mut state = McpRuntimeState::new(initial_cfg, false);
+        let run_frame = |st: &mut McpRuntimeState, req: &Value| -> Value {
+            let line = format!("{}\n", serde_json::to_string(req).unwrap());
+            let mut r = io::Cursor::new(line.into_bytes());
+            let mut w = Vec::new();
+            serve_io_watched(&mut r, &mut w, st);
+            let out_s = String::from_utf8(w).expect("MCP stdout must be valid UTF-8 JSON-RPC");
+            serde_json::from_str(out_s.trim()).expect("MCP stdout must contain ONLY valid JSON-RPC")
+        };
+
+        let st1 = run_frame(
+            &mut state,
+            &json!({"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"kb_status","arguments":{}}}),
+        );
+        let st2 = run_frame(
+            &mut state,
+            &json!({"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"kb_status","arguments":{}}}),
+        );
+        assert!(st1
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("17 docs"));
+        assert_eq!(
+            st1.pointer("/result/content/0/text"),
+            st2.pointer("/result/content/0/text")
+        );
+        assert_eq!(
+            status_hits.load(Ordering::SeqCst),
+            1,
+            "second kb_status within 3s TTL must serve from snapshot cache"
+        );
+
+        // Hot-reload to `allow_passage_read = false` (ensure length changes so stat gate triggers immediately).
+        write_toml(false, "# disable passage read via hot reload\n");
+        let read_after_reload = run_frame(
+            &mut state,
+            &json!({
+                "jsonrpc":"2.0","id":303,"method":"tools/call",
+                "params":{"name":"kb_read","arguments":{"path": safe_rs.display().to_string()}}
+            }),
+        );
+        assert_eq!(
+            read_after_reload
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
+            Some(true),
+            "hot-reloaded allow_passage_read=false must immediately block kb_read"
+        );
+
+        // Corrupt / flag-injected config (`--evil` prefix) MUST fail closed, preserving `allow_passage_read=false`
+        // and emitting ZERO non-JSON-RPC bytes onto MCP stdout!
+        fs::write(
+            &cfg_path,
+            "[engine]\nurl = \"http://127.0.0.1:9200\"\n[[sources]]\nkey = \"bad\"\nname = \"Bad\"\npath = \"/tmp\"\nprefix = \"--evil\"\n",
+        )
+        .unwrap();
+        let read_after_bad_reload = run_frame(
+            &mut state,
+            &json!({
+                "jsonrpc":"2.0","id":304,"method":"tools/call",
+                "params":{"name":"kb_read","arguments":{"path": safe_rs.display().to_string()}}
+            }),
+        );
+        assert_eq!(
+            read_after_bad_reload
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
+            Some(true),
+            "malformed/unsafe hot-reload must fail closed keeping previous firewall"
+        );
+
+        srv.join().unwrap();
+        drop(fs::remove_dir_all(&tmp));
     }
 }

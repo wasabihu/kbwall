@@ -9,16 +9,47 @@ mod sync;
 use config::{default_config_path, expand_tilde, KbConfig};
 use http_loopback::ReadOnlyHttpClient;
 use query::{
-    def_response_to_json, execute_def, execute_search, fetch_status, format_def_text,
-    format_search_text, format_status_text, search_response_to_json, DefRequest, SearchRequest,
+    def_batch_response_to_json, execute_def_batch, execute_search_batch, fetch_status,
+    format_def_batch_text, format_search_text, format_status_text, search_response_to_json,
+    DefRequest, IndexRouter, SearchRequest,
 };
 use serde_json::json;
 use std::env;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
+fn write_to_sink<W: Write>(sink: &mut W, text: &str, trailing_newline: bool) -> io::Result<bool> {
+    let res = if trailing_newline {
+        writeln!(sink, "{text}").and_then(|()| sink.flush())
+    } else {
+        write!(sink, "{text}").and_then(|()| sink.flush())
+    };
+    match res {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_stdout_raw(text: &str, trailing_newline: bool) {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if matches!(write_to_sink(&mut handle, text, trailing_newline), Ok(true)) {
+        process::exit(0);
+    }
+}
+
+fn write_stdout_line(text: &str) {
+    write_stdout_raw(text, true);
+}
+
+fn write_stdout(text: &str) {
+    write_stdout_raw(text, false);
+}
+
 fn print_help() {
-    println!(
+    write_stdout_line(&format!(
         "kbwall {} — Air-gapped, read-only Rust MCP firewall for XERJ & ES-compatible local KBs\n\n\
          USAGE:\n\
            kbwall <COMMAND> [OPTIONS]\n\n\
@@ -37,7 +68,7 @@ fn print_help() {
            -V, --version         Print version\n\
            -h, --help            Print help",
         env!("CARGO_PKG_VERSION")
-    );
+    ));
 }
 
 fn extract_config_flag(args: &[String]) -> (PathBuf, Vec<String>) {
@@ -66,12 +97,14 @@ fn extract_config_flag(args: &[String]) -> (PathBuf, Vec<String>) {
 
 fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
     let mut query_parts: Vec<String> = Vec::new();
+    let mut explicit_queries: Vec<String> = Vec::new();
     let mut target: Option<String> = None;
     let mut group: Option<String> = None;
     let mut scope = cfg.default_scope.clone();
     let mut mode = "bm25".to_string();
     let mut limit: usize = 8;
     let mut max_chars: usize = 260;
+    let mut context_lines: usize = 0;
     let mut include_all = false;
     let mut as_json = false;
 
@@ -80,7 +113,27 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
         let Some(a) = args.get(i) else {
             break;
         };
+        if let Some(val) = a.strip_prefix("--query=") {
+            if !val.trim().is_empty() {
+                explicit_queries.push(val.trim().to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--context-lines=") {
+            if let Ok(v) = val.parse::<usize>() {
+                context_lines = v.min(25);
+            }
+            i += 1;
+            continue;
+        }
         match a.as_str() {
+            "-q" | "--query" if i + 1 < args.len() => {
+                if let Some(v) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    explicit_queries.push(v.to_string());
+                }
+                i += 2;
+            }
             "--target" if i + 1 < args.len() => {
                 target = args.get(i + 1).cloned();
                 i += 2;
@@ -113,6 +166,12 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
                 }
                 i += 2;
             }
+            "--context-lines" if i + 1 < args.len() => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    context_lines = v.min(25);
+                }
+                i += 2;
+            }
             "--include-opt-in" | "--all-sources" => {
                 include_all = true;
                 i += 1;
@@ -128,18 +187,27 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
         }
     }
 
-    let query = query_parts.join(" ");
-    if query.trim().is_empty() {
-        eprintln!("Usage: kbwall search <query> [--scope docs|code|all] [--group <g>] [--target <t>] [--limit N] [--json]");
+    let mut queries = explicit_queries;
+    let joined_pos = query_parts.join(" ");
+    if !joined_pos.trim().is_empty() {
+        queries.insert(0, joined_pos);
+    }
+    if queries.is_empty() {
+        eprintln!(
+            "Usage: kbwall search <query> [--query <q>...] [--scope docs|code|all] [--group <g>] [--target <t>] [--context-lines N] [--limit N] [--json]"
+        );
         return 2;
     }
     let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+    let router = IndexRouter::load_or_build(cfg, &client, false);
     let include_non_default = include_all || group.is_some() || target.is_some();
-    match execute_search(
+    let first_q = queries.first().map_or("", String::as_str);
+    match execute_search_batch(
         cfg,
         &client,
+        &queries,
         &SearchRequest {
-            query: &query,
+            query: first_q,
             target: target.as_deref(),
             group: group.as_deref(),
             scope: &scope,
@@ -148,15 +216,17 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
             mode: &mode,
             max_chars,
         },
+        context_lines,
+        router.as_ref(),
     ) {
         Ok(resp) => {
             if as_json {
                 let payload = search_response_to_json(&resp);
                 if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                    println!("{s}");
+                    write_stdout_line(&s);
                 }
             } else {
-                println!("{}", format_search_text(&resp));
+                write_stdout_line(&format_search_text(&resp));
             }
             0
         }
@@ -169,6 +239,7 @@ fn cmd_search(cfg: &KbConfig, args: &[String]) -> i32 {
 
 fn cmd_def(cfg: &KbConfig, args: &[String]) -> i32 {
     let mut sym_parts: Vec<String> = Vec::new();
+    let mut explicit_symbols: Vec<String> = Vec::new();
     let mut kind: Option<String> = None;
     let mut lang: Option<String> = None;
     let mut target: Option<String> = None;
@@ -182,7 +253,20 @@ fn cmd_def(cfg: &KbConfig, args: &[String]) -> i32 {
         let Some(a) = args.get(i) else {
             break;
         };
+        if let Some(val) = a.strip_prefix("--symbol=") {
+            if !val.trim().is_empty() {
+                explicit_symbols.push(val.trim().to_string());
+            }
+            i += 1;
+            continue;
+        }
         match a.as_str() {
+            "-s" | "--symbol" if i + 1 < args.len() => {
+                if let Some(v) = args.get(i + 1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    explicit_symbols.push(v.to_string());
+                }
+                i += 2;
+            }
             "--kind" if i + 1 < args.len() => {
                 kind = args.get(i + 1).cloned();
                 i += 2;
@@ -220,20 +304,27 @@ fn cmd_def(cfg: &KbConfig, args: &[String]) -> i32 {
         }
     }
 
-    let symbol = sym_parts.join(" ");
-    if symbol.trim().is_empty() {
+    let mut symbols = explicit_symbols;
+    let joined_sym = sym_parts.join(" ");
+    if !joined_sym.trim().is_empty() {
+        symbols.insert(0, joined_sym);
+    }
+    if symbols.is_empty() {
         eprintln!(
-            "Usage: kbwall def <symbol> [--kind <k>] [--lang <l>] [--group <g>] [--target <t>] [-k N] [--json]"
+            "Usage: kbwall def <symbol> [--symbol <s>...] [--kind <k>] [--lang <l>] [--group <g>] [--target <t>] [-k N] [--json]"
         );
         return 2;
     }
     let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+    let router = IndexRouter::load_or_build(cfg, &client, true);
     let include_non_default = include_all || group.is_some() || target.is_some();
-    match execute_def(
+    let first_sym = symbols.first().map_or("", String::as_str);
+    match execute_def_batch(
         cfg,
         &client,
+        &symbols,
         &DefRequest {
-            symbol: &symbol,
+            symbol: first_sym,
             kind: kind.as_deref(),
             lang: lang.as_deref(),
             target: target.as_deref(),
@@ -241,15 +332,16 @@ fn cmd_def(cfg: &KbConfig, args: &[String]) -> i32 {
             include_non_default,
             limit,
         },
+        router.as_ref(),
     ) {
-        Ok(resp) => {
+        Ok(resps) => {
             if as_json {
-                let payload = def_response_to_json(&resp);
+                let payload = def_batch_response_to_json(&resps);
                 if let Ok(s) = serde_json::to_string_pretty(&payload) {
-                    println!("{s}");
+                    write_stdout_line(&s);
                 }
             } else {
-                println!("{}", format_def_text(&resp));
+                write_stdout_line(&format_def_batch_text(&resps));
             }
             0
         }
@@ -295,10 +387,10 @@ fn cmd_status(cfg: &KbConfig, args: &[String]) -> i32 {
             }
         }
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
-            println!("{s}");
+            write_stdout_line(&s);
         }
     } else {
-        println!("{}", format_status_text(&st));
+        write_stdout_line(&format_status_text(&st));
     }
     i32::from(!st.ok)
 }
@@ -336,7 +428,7 @@ fn cmd_read(cfg: &KbConfig, args: &[String]) -> i32 {
     };
     match cfg.read_passage(Path::new(&p), start_line, end_line) {
         Ok(out) => {
-            print!("{out}");
+            write_stdout(&out);
             0
         }
         Err(e) => {
@@ -351,12 +443,21 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
     let mut group: Option<String> = None;
     let mut dry_run = false;
     let mut recreate = false;
+    let mut force = false;
+    let mut jobs: usize = 4;
     let mut as_json = false;
     let mut i = 0usize;
     while i < args.len() {
         let Some(a) = args.get(i) else {
             break;
         };
+        if let Some(val) = a.strip_prefix("--jobs=") {
+            if let Ok(v) = val.parse::<usize>() {
+                jobs = v.clamp(1, 8);
+            }
+            i += 1;
+            continue;
+        }
         match a.as_str() {
             "--target" if i + 1 < args.len() => {
                 target = args.get(i + 1).cloned();
@@ -373,6 +474,16 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
             "--recreate" => {
                 recreate = true;
                 i += 1;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
+            }
+            "-j" | "--jobs" if i + 1 < args.len() => {
+                if let Some(v) = args.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                    jobs = v.clamp(1, 8);
+                }
+                i += 2;
             }
             "--json" => {
                 as_json = true;
@@ -401,25 +512,41 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
     }
 
     let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
-    let results: Vec<_> = selected
-        .iter()
-        .map(|s| sync::sync_source(cfg, &client, s, dry_run, recreate))
-        .collect();
+    let sync_opts = sync::SyncOptions {
+        dry_run,
+        recreate,
+        force,
+        jobs,
+    };
+    let results = sync::sync_sources(cfg, &client, &selected, &sync_opts);
     let all_ok = results
         .iter()
         .all(|r| r.get("ok").and_then(serde_json::Value::as_bool) == Some(true));
-    if !dry_run {
+    let any_synced = results.iter().any(|r| {
+        r.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+            && r.get("skipped").and_then(serde_json::Value::as_bool) != Some(true)
+    });
+    let vocab_missing = cfg.vocab_file.as_ref().is_some_and(|p| !p.is_file());
+    if !dry_run && (any_synced || force || vocab_missing) {
         sync::refresh_vocab_cache(cfg, &client);
+        IndexRouter::invalidate_disk_cache(cfg);
     }
 
     if as_json {
         if let Ok(s) = serde_json::to_string_pretty(&json!({ "ok": all_ok, "results": results })) {
-            println!("{s}");
+            write_stdout_line(&s);
         }
     } else {
         for r in &results {
             let ok = r.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-            let mark = if ok { "OK" } else { "ERR" };
+            let skipped = r.get("skipped").and_then(serde_json::Value::as_bool) == Some(true);
+            let mark = if !ok {
+                "ERR"
+            } else if skipped {
+                "SKIP"
+            } else {
+                "OK"
+            };
             let t = r
                 .get("target")
                 .and_then(serde_json::Value::as_str)
@@ -434,7 +561,7 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
                 .filter(|s| !s.is_empty())
                 .or_else(|| r.get("reason").and_then(serde_json::Value::as_str))
                 .unwrap_or("");
-            println!("[{mark}] {t} ({p}) {detail}");
+            write_stdout_line(&format!("[{mark}] {t} ({p}) {detail}"));
         }
     }
     i32::from(!all_ok)
@@ -443,31 +570,35 @@ fn cmd_sync(cfg: &KbConfig, args: &[String]) -> i32 {
 fn cmd_check(cfg: &KbConfig) -> i32 {
     let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
     let healthy = client.health_check(std::time::Duration::from_secs(2));
-    println!("Config: {}", cfg.config_path.display());
-    println!(
+    write_stdout_line(&format!("Config: {}", cfg.config_path.display()));
+    write_stdout_line(&format!(
         "Engine: {} ({})",
         cfg.endpoint.raw_url,
         if healthy { "online" } else { "offline" }
-    );
-    println!(
+    ));
+    write_stdout_line(&format!(
         "Security: read-only MCP, loopback HTTP (zero TLS), {} global excludes, kb_read={} (max {} lines)",
         cfg.global_excludes.len(),
         cfg.allow_passage_read,
         cfg.max_read_lines
-    );
-    println!(
+    ));
+    write_stdout_line(&format!(
         "Query: default_scope={}, cjk_enhance={}, fuzzy_fallback={}, synonym_groups={}",
         cfg.default_scope,
         cfg.enable_cjk_enhance,
         cfg.enable_fuzzy_fallback,
         cfg.synonym_groups.len()
-    );
+    ));
     let existing = cfg.sources.iter().filter(|s| s.path.is_dir()).count();
-    println!(
+    write_stdout_line(&format!(
         "Sources: {}/{} directories present",
         existing,
         cfg.sources.len()
-    );
+    ));
+    let shadow_warnings = cfg.shadowed_source_warnings();
+    for w in &shadow_warnings {
+        eprintln!("WARNING: {w}");
+    }
     0
 }
 
@@ -499,7 +630,7 @@ fn cmd_setup(cfg_path: &Path, args: &[String]) -> i32 {
     if let Some(target_file) = explicit_file {
         return match setup::wire_mcp_config_file(&target_file, &server_name, &self_bin, cfg_path) {
             Ok(msg) => {
-                println!("{msg}");
+                write_stdout_line(&msg);
                 0
             }
             Err(e) => {
@@ -511,17 +642,17 @@ fn cmd_setup(cfg_path: &Path, args: &[String]) -> i32 {
 
     let targets = setup::detect_agent_mcp_configs();
     if targets.is_empty() {
-        println!(
+        write_stdout_line(&format!(
             "No AI agent MCP configs auto-detected. Add manually:\n  command: {}\n  args: [\"mcp\", \"--config\", \"{}\"]",
             self_bin.display(),
             cfg_path.display()
-        );
+        ));
         return 0;
     }
     let mut had_err = false;
     for (agent, path) in targets {
         match setup::wire_mcp_config_file(&path, &server_name, &self_bin, cfg_path) {
-            Ok(msg) => println!("[{agent}] {msg}"),
+            Ok(msg) => write_stdout_line(&format!("[{agent}] {msg}")),
             Err(e) => {
                 eprintln!("[{agent}] error: {e}");
                 had_err = true;
@@ -542,7 +673,7 @@ fn main() {
             .first()
             .is_some_and(|a| a == "-V" || a == "--version")
     {
-        println!("kbwall {}", env!("CARGO_PKG_VERSION"));
+        write_stdout_line(&format!("kbwall {}", env!("CARGO_PKG_VERSION")));
         return;
     }
 
@@ -556,7 +687,7 @@ fn main() {
     if cmd == "init" {
         let force = sub_args.iter().any(|a| a == "--force");
         match setup::init_config(&cfg_path, force) {
-            Ok(msg) => println!("{msg}"),
+            Ok(msg) => write_stdout_line(&msg),
             Err(e) => {
                 eprintln!("kbwall init error: {e}");
                 process::exit(1);
@@ -591,4 +722,44 @@ fn main() {
         }
     };
     process::exit(rc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BrokenPipeWriter;
+
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+        }
+    }
+
+    #[test]
+    fn write_to_sink_absorbs_broken_pipe_without_panicking() {
+        let mut pipe = BrokenPipeWriter;
+        assert!(write_to_sink(&mut pipe, "line output", true).unwrap());
+        assert!(write_to_sink(&mut pipe, "raw output", false).unwrap());
+
+        let mut ok_buf = Vec::new();
+        assert!(!write_to_sink(&mut ok_buf, "hello", true).unwrap());
+        assert_eq!(ok_buf, b"hello\n");
+    }
+
+    #[test]
+    fn extract_config_flag_handles_short_long_and_equals_syntax() {
+        let args = vec![
+            "search".to_string(),
+            "--config=/tmp/custom.toml".to_string(),
+            "query".to_string(),
+        ];
+        let (p, rest) = extract_config_flag(&args);
+        assert_eq!(p, PathBuf::from("/tmp/custom.toml"));
+        assert_eq!(rest, vec!["search".to_string(), "query".to_string()]);
+    }
 }

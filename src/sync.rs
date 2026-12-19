@@ -260,6 +260,15 @@ pub(crate) fn collect_effective_sync_excludes(cfg: &KbConfig, src: &SourceConfig
     let base = collect_excludes(cfg, src);
     let mut seen: HashSet<String> = base.iter().cloned().collect();
     let mut out = base;
+    for pat in src
+        .sync_exclude
+        .iter()
+        .chain(cfg.effective_sync_excludes(src).iter())
+    {
+        if seen.insert(pat.clone()) {
+            out.push(pat.clone());
+        }
+    }
     let src_resolved = resolve_comparable_path(&src.path);
 
     for other in &cfg.sources {
@@ -1295,6 +1304,7 @@ fn execute_autoindex_for_source(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn sync_source(
     cfg: &KbConfig,
     client: &ReadOnlyHttpClient,
