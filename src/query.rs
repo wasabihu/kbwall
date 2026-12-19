@@ -62,6 +62,8 @@ pub(crate) struct QueryAnalysis {
     pub(crate) raw_chunks: Vec<String>,
     pub(crate) unicode_terms: Vec<String>,
     pub(crate) cjk_words: Vec<String>,
+    pub(crate) cjk_concept_groups: Vec<Vec<String>>,
+    pub(crate) unicode_synonyms: Vec<(String, Vec<String>)>,
     pub(crate) bigram_groups: Vec<Vec<String>>,
     pub(crate) clause_groups: Vec<Vec<String>>,
     pub(crate) synonym_terms: Vec<String>,
@@ -248,6 +250,127 @@ fn extract_cjk_spans(text: &str) -> Vec<String> {
     spans
 }
 
+fn expand_concept_synonyms(concept: &str, groups: &[Vec<String>]) -> Vec<String> {
+    let trimmed_concept = concept.trim();
+    if trimmed_concept.is_empty() {
+        return Vec::new();
+    }
+    let c_low = trimmed_concept.to_ascii_lowercase();
+    let c_simp = to_simplified(&c_low);
+    let c_has_cjk = contains_cjk(&c_low);
+
+    let mut out = Vec::new();
+    push_unique(&mut out, trimmed_concept.to_string());
+    if c_has_cjk {
+        for v in cjk_variants(trimmed_concept) {
+            push_unique(&mut out, v);
+        }
+    }
+
+    for group in groups {
+        let matched = group.iter().any(|cand| {
+            let cl = cand.trim().to_ascii_lowercase();
+            if cl.is_empty() {
+                return false;
+            }
+            if c_has_cjk || contains_cjk(&cl) {
+                cl == c_low || to_simplified(&cl) == c_simp
+            } else {
+                cl == c_low
+            }
+        });
+        if matched {
+            for cand in group {
+                let t = cand.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                push_unique(&mut out, t.to_string());
+                if contains_cjk(t) {
+                    for v in cjk_variants(t) {
+                        push_unique(&mut out, v);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Split an unspaced CJK compound span (such as `"腾讯股东应占溢利"` or `"阿里巴巴股份回购"`)
+/// around the longest matching multi-character synonym phrase when doing so leaves a valid
+/// `>= 2`-char entity prefix/suffix, while keeping exact synonym phrases intact.
+fn split_cjk_span_around_synonyms(span: &str, groups: &[Vec<String>]) -> Vec<String> {
+    let span_chars: Vec<char> = span.chars().collect();
+    if span_chars.len() < 4 {
+        return vec![span.to_string()];
+    }
+    let span_simp = to_simplified(&span.to_ascii_lowercase());
+    let span_simp_chars: Vec<char> = span_simp.chars().collect();
+    if span_simp_chars.len() != span_chars.len() {
+        return vec![span.to_string()];
+    }
+
+    // If the entire span already exact-matches a configured synonym entry, keep it whole.
+    for group in groups {
+        for cand in group {
+            let cl = cand.trim().to_ascii_lowercase();
+            if !cl.is_empty() && contains_cjk(&cl) && to_simplified(&cl) == span_simp {
+                return vec![span.to_string()];
+            }
+        }
+    }
+
+    let mut best_match: Option<(usize, usize)> = None;
+    for group in groups {
+        for cand in group {
+            let cl = cand.trim().to_ascii_lowercase();
+            if cl.is_empty() || !contains_cjk(&cl) || cl.chars().any(|c| !is_cjk_ideograph(c)) {
+                continue;
+            }
+            let cand_simp = to_simplified(&cl);
+            let cand_chars: Vec<char> = cand_simp.chars().collect();
+            let clen = cand_chars.len();
+            if clen < 2 || clen >= span_chars.len() {
+                continue;
+            }
+            for start in 0..=(span_simp_chars.len() - clen) {
+                if span_simp_chars.get(start..start + clen) == Some(cand_chars.as_slice()) {
+                    let prefix_len = start;
+                    let suffix_len = span_chars.len() - (start + clen);
+                    let valid_split = (prefix_len == 0 || prefix_len >= 2)
+                        && (suffix_len == 0 || suffix_len >= 2)
+                        && (prefix_len >= 2 || suffix_len >= 2);
+                    if valid_split && best_match.is_none_or(|(_, prev_len)| clen > prev_len) {
+                        best_match = Some((start, clen));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((start, clen)) = best_match {
+        let mut parts = Vec::with_capacity(3);
+        if start >= 2 {
+            if let Some(p) = span_chars.get(..start) {
+                parts.push(p.iter().collect());
+            }
+        }
+        if let Some(m) = span_chars.get(start..start + clen) {
+            parts.push(m.iter().collect());
+        }
+        if start + clen + 2 <= span_chars.len() {
+            if let Some(s) = span_chars.get(start + clen..) {
+                parts.push(s.iter().collect());
+            }
+        }
+        if parts.len() >= 2 {
+            return parts;
+        }
+    }
+    vec![span.to_string()]
+}
+
 fn expand_synonyms(query_lower: &str, terms: &[String], groups: &[Vec<String>]) -> Vec<String> {
     let query_simp = to_simplified(query_lower);
     let mut out = Vec::new();
@@ -292,7 +415,8 @@ fn expand_synonyms(query_lower: &str, terms: &[String], groups: &[Vec<String>]) 
 
 /// Analyze any multilingual query (English, European, Japanese, Korean, Chinese, or mixed).
 /// When `enable_cjk_enhance` is true and CJK ideographs are present, automatically adds
-/// Simplified/Traditional variants, homophone snapping, statutory clause variants, and bigrams.
+/// Simplified/Traditional variants, homophone snapping, statutory clause variants, and
+/// per-concept synonym expansions.
 pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
     let raw_chunks: Vec<String> = query
         .split_whitespace()
@@ -303,7 +427,7 @@ pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
 
     let has_cjk = cfg.enable_cjk_enhance && contains_cjk(query);
 
-    let (clause_groups, cleaned) = if has_cjk {
+    let (clause_groups, mut cleaned) = if has_cjk {
         let mut stripped = query.to_string();
         for sp in STOP_PHRASES {
             stripped = stripped.replace(sp, " ");
@@ -313,8 +437,34 @@ pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
         (Vec::new(), query.to_string())
     };
 
-    let unicode_terms = extract_unicode_words(&cleaned);
+    let mut cjk_concept_groups: Vec<Vec<String>> = Vec::new();
     let mut cjk_words = Vec::new();
+
+    // Detect mixed alphanumeric+CJK synonym triggers (e.g. `"k药"` -> `["k药", "帕博利珠单抗", "pembrolizumab", "keytruda"]`)
+    // before splitting into pure-Unicode vs pure-CJK spans so single-char stems aren't orphaned.
+    if has_cjk && !cfg.synonym_groups.is_empty() {
+        let cleaned_low_simp = to_simplified(&cleaned.to_ascii_lowercase());
+        for group in &cfg.synonym_groups {
+            for cand in group {
+                let cl = cand.trim().to_ascii_lowercase();
+                let is_mixed = contains_cjk(&cl) && cl.chars().any(|c| c.is_ascii_alphanumeric());
+                if is_mixed {
+                    let cl_simp = to_simplified(&cl);
+                    if !cl_simp.is_empty() && cleaned_low_simp.contains(&cl_simp) {
+                        let expanded = expand_concept_synonyms(cand, &cfg.synonym_groups);
+                        if !expanded.is_empty() && !cjk_concept_groups.contains(&expanded) {
+                            cjk_concept_groups.push(expanded);
+                        }
+                        push_unique(&mut cjk_words, cand.trim().to_string());
+                        cleaned = cleaned.replace(cand.trim(), " ");
+                        cleaned = cleaned.replace(&cl, " ");
+                    }
+                }
+            }
+        }
+    }
+
+    let unicode_terms = extract_unicode_words(&cleaned);
     let mut bigram_groups: Vec<Vec<String>> = Vec::new();
     let mut pinyin_corrections = Vec::new();
 
@@ -327,13 +477,25 @@ pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
                     pinyin_corrections.push(c);
                 }
             }
-            for st in snapped_terms {
-                push_unique(&mut cjk_words, st);
+            for st in &snapped_terms {
+                push_unique(&mut cjk_words, st.clone());
             }
             if span.chars().count() >= 2 {
                 push_unique(&mut cjk_words, snapped.clone());
                 if snapped != span {
                     push_unique(&mut cjk_words, span.clone());
+                }
+                for concept_piece in split_cjk_span_around_synonyms(&snapped, &cfg.synonym_groups) {
+                    push_unique(&mut cjk_words, concept_piece.clone());
+                    let mut expanded = expand_concept_synonyms(&concept_piece, &cfg.synonym_groups);
+                    if snapped != span && concept_piece == snapped {
+                        for orig_v in cjk_variants(&span) {
+                            push_unique(&mut expanded, orig_v);
+                        }
+                    }
+                    if !expanded.is_empty() && !cjk_concept_groups.contains(&expanded) {
+                        cjk_concept_groups.push(expanded);
+                    }
                 }
             }
 
@@ -356,6 +518,16 @@ pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
         }
     }
 
+    let mut unicode_synonyms: Vec<(String, Vec<String>)> = Vec::new();
+    for ut in &unicode_terms {
+        if !is_structural_identifier_anchor(ut) {
+            let syns = expand_concept_synonyms(ut, &cfg.synonym_groups);
+            if syns.len() > 1 {
+                unicode_synonyms.push((ut.clone(), syns));
+            }
+        }
+    }
+
     let query_lower = query.to_ascii_lowercase();
     let synonym_terms = expand_synonyms(&query_lower, &unicode_terms, &cfg.synonym_groups);
 
@@ -363,6 +535,8 @@ pub(crate) fn analyze_query(query: &str, cfg: &KbConfig) -> QueryAnalysis {
         raw_chunks,
         unicode_terms,
         cjk_words,
+        cjk_concept_groups,
+        unicode_synonyms,
         bigram_groups,
         clause_groups,
         synonym_terms,
@@ -407,14 +581,31 @@ const FULL_SEARCH_SOURCE_FIELDS: &[&str] = &[
     "impl",
 ];
 
-/// Emit an FTS-projectable disjunction (`bool.should` of individual `term` nodes) instead of
-/// `{"terms": {field: [...]}}`. In `xerj-engine`, `QueryNode::Terms` returns `None` from
-/// `query_node_to_fts_projected`, setting `bool_has_nonprojectable_nonscoring = true` and
-/// disabling the segment FTS fast path (`+806 ms` penalty across 57 indices).
+/// Emit an FTS-projectable exact keyword filter disjunction using metacharacter-free
+/// `{"wildcard": {field: {"value": v, "case_insensitive": false}}}` nodes instead of
+/// `QueryNode::Terms` (`{"terms": ...}`) or `QueryNode::Term` (`{"term": ...}`).
+///
+/// Why metacharacter-free `wildcard` instead of `term` or `terms`:
+/// 1. `QueryNode::Terms` returns `None` in `xerj-engine`'s `query_node_to_fts_projected`,
+///    disabling the segment FTS fast path (`+806 ms` penalty).
+/// 2. `QueryNode::Term` inside `filter` is harvested by `xerj-engine`'s
+///    `collect_passage_query_fields`, causing `fields._passage` to emit `field: "ax_format"` /
+///    `snippet: "pdf"` (`cite: xerj://...#b=0-3&f=ax_format`)!
+/// 3. `QueryNode::Wildcard` with zero `*`/`?` metacharacters projects 100% to an exact keyword
+///    FST lookup (`index.rs:59113`) while being ignored by `collect_passage_query_fields`!
 pub(crate) fn fts_terms_disjunction(field: &str, values: &[&str]) -> Value {
     let should: Vec<Value> = values
         .iter()
-        .map(|v| json!({ "term": { field: *v } }))
+        .map(|v| {
+            json!({
+                "wildcard": {
+                    field: {
+                        "value": *v,
+                        "case_insensitive": false
+                    }
+                }
+            })
+        })
         .collect();
     json!({
         "bool": {
@@ -427,7 +618,16 @@ pub(crate) fn fts_terms_disjunction(field: &str, values: &[&str]) -> Value {
 fn fts_string_terms_disjunction(field: &str, values: &[String]) -> Value {
     let should: Vec<Value> = values
         .iter()
-        .map(|v| json!({ "term": { field: v } }))
+        .map(|v| {
+            json!({
+                "wildcard": {
+                    field: {
+                        "value": v,
+                        "case_insensitive": false
+                    }
+                }
+            })
+        })
         .collect();
     json!({
         "bool": {
@@ -437,14 +637,42 @@ fn fts_string_terms_disjunction(field: &str, values: &[String]) -> Value {
     })
 }
 
-fn is_hard_unicode_anchor(term: &str) -> bool {
-    term.chars().count() >= 4
-        || term.contains('_')
-        || term.contains("::")
-        || term.chars().any(|c| c.is_ascii_digit())
+fn has_inner_camel_case(term: &str) -> bool {
+    let mut saw_lower = false;
+    for ch in term.chars() {
+        if ch.is_ascii_lowercase() {
+            saw_lower = true;
+        } else if ch.is_ascii_uppercase() && saw_lower {
+            return true;
+        }
+    }
+    false
 }
 
-fn unicode_anchor_unit(term: &str, fields: &[&str], fuzzy: bool, docs_only: bool) -> Value {
+/// Structural code identifiers (`snake_case`, `Foo::bar`, digits, inner `camelCase`, or `len >= 12`)
+/// are irreplaceable mandatory anchors: they MUST remain required in `must` even on Pass 2
+/// relaxation so a plain prose word like `"Rust"` can never satisfy quorum while dropping
+/// `"no_such_method_x9182"`.
+fn is_structural_identifier_anchor(term: &str) -> bool {
+    term.contains('_')
+        || term.contains("::")
+        || term.contains('/')
+        || term.chars().any(|c| c.is_ascii_digit())
+        || has_inner_camel_case(term)
+        || term.chars().count() >= 12
+}
+
+fn is_hard_unicode_anchor(term: &str) -> bool {
+    term.chars().count() >= 4 || is_structural_identifier_anchor(term)
+}
+
+fn unicode_anchor_unit(
+    term: &str,
+    synonyms: Option<&[String]>,
+    fields: &[&str],
+    fuzzy: bool,
+    docs_only: bool,
+) -> Value {
     let mut should = vec![
         json!({
             "multi_match": {
@@ -457,6 +685,22 @@ fn unicode_anchor_unit(term: &str, fields: &[&str], fuzzy: bool, docs_only: bool
         }),
         json!({ "match_phrase": { "body": { "query": term, "boost": 3.5 } } }),
     ];
+    if let Some(syns) = synonyms {
+        for syn in syns.iter().take(10) {
+            if syn.eq_ignore_ascii_case(term) {
+                continue;
+            }
+            should.push(json!({
+                "multi_match": {
+                    "query": syn,
+                    "fields": fields,
+                    "operator": "and",
+                    "lenient": true,
+                    "boost": 2.4
+                }
+            }));
+        }
+    }
     if !docs_only {
         should.push(
             json!({ "term": { "name": { "value": term, "case_insensitive": true, "boost": 6.0 } } }),
@@ -465,7 +709,11 @@ fn unicode_anchor_unit(term: &str, fields: &[&str], fuzzy: bool, docs_only: bool
         should.push(json!({ "match_phrase": { "impl": { "query": term, "boost": 2.0 } } }));
         should.push(json!({ "match_phrase": { "text": { "query": term, "boost": 2.5 } } }));
     }
-    if fuzzy && term.chars().count() >= 4 && term.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    if fuzzy
+        && term.chars().count() >= 4
+        && !term.chars().any(|c| c.is_ascii_digit())
+        && term.chars().all(|c| c.is_alphanumeric() || c == '_')
+    {
         let low = term.to_lowercase();
         for f in if docs_only {
             &["body"][..]
@@ -509,12 +757,12 @@ fn clause_anchor_unit(variants: &[String], docs_only: bool) -> Value {
     })
 }
 
-fn cjk_word_fts_unit(word: &str, text_fields: &[&str], strict: bool) -> Value {
-    let variants = cjk_variants(word);
-    let mut var_clauses = Vec::with_capacity(variants.len().max(1));
-    for v in variants.iter().take(3) {
+fn concept_group_fts_unit(variants: &[String], text_fields: &[&str], strict: bool) -> Value {
+    let mut var_clauses = Vec::with_capacity(variants.len().clamp(1, 12));
+    for v in variants.iter().take(12) {
         let char_len = v.chars().count();
-        if (strict && char_len <= 7) || char_len <= 3 {
+        let is_cjk = contains_cjk(v);
+        if !is_cjk || (strict && char_len <= 7) || char_len <= 3 {
             var_clauses.push(json!({
                 "multi_match": {
                     "query": v,
@@ -549,36 +797,211 @@ fn cjk_word_fts_unit(word: &str, text_fields: &[&str], strict: bool) -> Value {
     }
 }
 
+fn concept_group_subword_fts_unit(variants: &[String], text_fields: &[&str]) -> Value {
+    let mut var_clauses = Vec::with_capacity(variants.len().clamp(1, 12));
+    for v in variants.iter().take(12) {
+        let char_len = v.chars().count();
+        let is_cjk = contains_cjk(v);
+        if !is_cjk || char_len <= 3 {
+            var_clauses.push(json!({
+                "multi_match": {
+                    "query": v,
+                    "fields": text_fields,
+                    "operator": "and",
+                    "lenient": true,
+                    "boost": 2.0
+                }
+            }));
+        } else {
+            var_clauses.push(json!({
+                "multi_match": {
+                    "query": v,
+                    "fields": text_fields,
+                    "minimum_should_match": 1,
+                    "lenient": true,
+                    "boost": 1.6
+                }
+            }));
+        }
+    }
+    if var_clauses.len() == 1 {
+        var_clauses.pop().unwrap_or_else(|| json!({}))
+    } else {
+        json!({
+            "bool": {
+                "should": var_clauses,
+                "minimum_should_match": 1
+            }
+        })
+    }
+}
+
+fn build_cjk_sparse_backfill_body(
+    query: &str,
+    info: &QueryAnalysis,
+    limit: usize,
+    mode: &str,
+    scope: &str,
+) -> Value {
+    let fetch_size = limit.saturating_mul(4).clamp(16, 64);
+    let docs_only = scope == "docs";
+    let code_only = scope == "code";
+    let text_fields: &[&str] = if code_only {
+        &[
+            "defs^4",
+            "symbols.name^3",
+            "code^3.5",
+            "impl^1.8",
+            "body",
+            "text",
+        ]
+    } else if docs_only {
+        &["title^3.5", "body^2"]
+    } else {
+        &[
+            "title^3.5",
+            "body^2",
+            "text^1.5",
+            "defs^3",
+            "code^2.5",
+            "impl^1.2",
+            "symbols.name^2",
+        ]
+    };
+
+    let mut must_clauses: Vec<Value> = Vec::new();
+    for w in info.unicode_terms.iter().take(8) {
+        let syns = info
+            .unicode_synonyms
+            .iter()
+            .find(|(k, _)| k == w)
+            .map(|(_, v)| v.as_slice());
+        must_clauses.push(unicode_anchor_unit(w, syns, text_fields, false, docs_only));
+    }
+
+    let mut concept_units: Vec<Value> = Vec::new();
+    for (idx, cg) in info.cjk_concept_groups.iter().take(8).enumerate() {
+        // Keep the primary non-synonym-expanded entity strict (`operator: "and"`) while
+        // relaxing >=4-char secondary/metric concepts to sub-bigram match (`minimum_should_match: 1`),
+        // and require ALL concepts (`w_msm = n` for `n <= 3`) so unrelated entities never leak in.
+        if idx == 0 && cg.len() <= 2 {
+            concept_units.push(concept_group_fts_unit(cg, text_fields, true));
+        } else {
+            concept_units.push(concept_group_subword_fts_unit(cg, text_fields));
+        }
+    }
+    let n = concept_units.len();
+    if n > 0 {
+        let w_msm = if n <= 3 {
+            n
+        } else {
+            ((n * 3).div_ceil(4)).max(2)
+        };
+        must_clauses.push(json!({
+            "bool": {
+                "should": concept_units,
+                "minimum_should_match": w_msm
+            }
+        }));
+    }
+
+    let mut should: Vec<Value> = Vec::new();
+    if query.chars().count() >= 3 {
+        should.push(json!({ "match_phrase": { "body": { "query": query, "boost": 5.0 } } }));
+    }
+    let mut bool_clause = json!({
+        "must": must_clauses,
+        "should": should,
+        "must_not": [{ "prefix": { "ax_format": "bak-" } }]
+    });
+    if let Some(map) = bool_clause.as_object_mut() {
+        if code_only {
+            map.insert(
+                "filter".to_string(),
+                json!([fts_terms_disjunction("ax_format", CODE_FORMATS)]),
+            );
+        } else if docs_only {
+            map.insert(
+                "filter".to_string(),
+                json!([fts_terms_disjunction("ax_format", DOC_FORMATS)]),
+            );
+        }
+    }
+
+    let dsl_query = if mode == "hybrid" {
+        json!({
+            "hybrid": {
+                "queries": [
+                    { "query": { "bool": bool_clause }, "weight": 1.0 },
+                    {
+                        "query": {
+                            "semantic": {
+                                "field": "body",
+                                "query": query,
+                                "k": fetch_size,
+                                "filter": build_scope_filter_clause(scope)
+                            }
+                        },
+                        "weight": 0.4
+                    }
+                ]
+            }
+        })
+    } else {
+        json!({ "bool": bool_clause })
+    };
+
+    let source_fields = if mode == "hybrid" {
+        FULL_SEARCH_SOURCE_FIELDS
+    } else {
+        SLIM_SEARCH_SOURCE_FIELDS
+    };
+    let mut body = json!({
+        "query": dsl_query,
+        "size": fetch_size,
+        "_source": source_fields
+    });
+    if mode != "hybrid" {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("fields".to_string(), json!(["_passage"]));
+        }
+    }
+    body
+}
+
 fn build_cjk_recall_clause(
     info: &QueryAnalysis,
     text_fields: &[&str],
     require_anchors: bool,
     has_hard_anchors: bool,
 ) -> Option<Value> {
-    let mut word_units: Vec<Value> = Vec::new();
-    if !info.cjk_words.is_empty() {
+    let mut concept_units: Vec<Value> = Vec::new();
+    if !info.cjk_concept_groups.is_empty() {
+        for cg in info.cjk_concept_groups.iter().take(8) {
+            concept_units.push(concept_group_fts_unit(cg, text_fields, require_anchors));
+        }
+    } else if !info.cjk_words.is_empty() {
         for w in info.cjk_words.iter().take(8) {
-            word_units.push(cjk_word_fts_unit(w, text_fields, require_anchors));
+            let vars = cjk_variants(w);
+            concept_units.push(concept_group_fts_unit(&vars, text_fields, require_anchors));
         }
     } else if !info.bigram_groups.is_empty() {
         for bg in info.bigram_groups.iter().take(8) {
-            if let Some(first) = bg.first() {
-                word_units.push(cjk_word_fts_unit(first, text_fields, require_anchors));
-            }
+            concept_units.push(concept_group_fts_unit(bg, text_fields, require_anchors));
         }
     }
-    if word_units.is_empty() {
+    if concept_units.is_empty() {
         return None;
     }
 
-    let n = word_units.len();
+    let n = concept_units.len();
     let w_msm = if n <= 1 {
         1
     } else if require_anchors {
         if has_hard_anchors {
             n.div_ceil(2).max(1)
-        } else if n == 2 {
-            2
+        } else if n <= 3 {
+            n
         } else {
             ((n * 3).div_ceil(4)).max(2)
         }
@@ -586,46 +1009,16 @@ fn build_cjk_recall_clause(
         n.div_ceil(2).max(1)
     };
 
-    let primary_cjk = if n == 1 {
-        word_units.pop().unwrap_or_else(|| json!({}))
+    if n == 1 {
+        Some(concept_units.pop().unwrap_or_else(|| json!({})))
     } else {
-        json!({
+        Some(json!({
             "bool": {
-                "should": word_units,
+                "should": concept_units,
                 "minimum_should_match": w_msm
             }
-        })
-    };
-
-    let cjk_synonyms: Vec<&String> = info
-        .synonym_terms
-        .iter()
-        .filter(|s| contains_cjk(s))
-        .take(3)
-        .collect();
-    if cjk_synonyms.is_empty() {
-        return Some(primary_cjk);
+        }))
     }
-
-    let mut branches = Vec::with_capacity(1 + cjk_synonyms.len());
-    branches.push(primary_cjk);
-    for syn in cjk_synonyms {
-        branches.push(json!({
-            "multi_match": {
-                "query": syn,
-                "fields": text_fields,
-                "operator": "and",
-                "lenient": true,
-                "boost": 1.8
-            }
-        }));
-    }
-    Some(json!({
-        "bool": {
-            "should": branches,
-            "minimum_should_match": 1
-        }
-    }))
 }
 
 fn build_wildcard_fallback_body(
@@ -731,8 +1124,17 @@ pub(crate) fn build_search_body(
 
         let mut all_anchors: Vec<Value> = Vec::new();
         let mut hard_anchors: Vec<Value> = Vec::new();
+        let mut structural_anchors: Vec<Value> = Vec::new();
         for w in info.unicode_terms.iter().take(10) {
-            let unit = unicode_anchor_unit(w, code_fields, fuzzy_terms, false);
+            let syns = info
+                .unicode_synonyms
+                .iter()
+                .find(|(k, _)| k == w)
+                .map(|(_, v)| v.as_slice());
+            let unit = unicode_anchor_unit(w, syns, code_fields, fuzzy_terms, false);
+            if is_structural_identifier_anchor(w) {
+                structural_anchors.push(unit.clone());
+            }
             if is_hard_unicode_anchor(w) {
                 hard_anchors.push(unit.clone());
             }
@@ -740,6 +1142,7 @@ pub(crate) fn build_search_body(
         }
         for cg in info.clause_groups.iter().take(4) {
             let unit = clause_anchor_unit(cg, false);
+            structural_anchors.push(unit.clone());
             hard_anchors.push(unit.clone());
             all_anchors.push(unit);
         }
@@ -757,9 +1160,22 @@ pub(crate) fn build_search_body(
             };
             must_clauses
                 .push(json!({ "bool": { "should": all_anchors, "minimum_should_match": msm } }));
-            // Hard-anchor preservation (Bug D4): never allow soft tokens to satisfy quorum while
-            // dropping all hard identifiers (`len >= 4`, `_`, `::`, digits) to 0 matches.
-            if !require_anchors && !hard_anchors.is_empty() && hard_anchors.len() < total_a {
+            // Irreplaceable structural identifier / statutory clause guard ([Q3] + D4):
+            // never let prose words like `"Rust"` or `"def"` satisfy quorum while dropping a
+            // structural identifier (`no_such_method_x9182`, `sync_target`, `Foo::bar`).
+            if !structural_anchors.is_empty()
+                && (!require_anchors || structural_anchors.len() < total_a)
+            {
+                let s_len = structural_anchors.len();
+                let s_msm = if require_anchors || s_len <= 2 {
+                    s_len
+                } else {
+                    ((s_len * 2).div_ceil(3)).max(2)
+                };
+                must_clauses.push(
+                    json!({ "bool": { "should": structural_anchors, "minimum_should_match": s_msm } }),
+                );
+            } else if !require_anchors && !hard_anchors.is_empty() && hard_anchors.len() < total_a {
                 let hard_msm = ((hard_anchors.len() * 2) / 3).max(1);
                 must_clauses.push(
                     json!({ "bool": { "should": hard_anchors, "minimum_should_match": hard_msm } }),
@@ -790,11 +1206,11 @@ pub(crate) fn build_search_body(
     } else {
         let docs_only = scope == "docs";
         let text_fields: &[&str] = if docs_only {
-            &["body^2", "title^1.5"]
+            &["title^3.5", "body^2"]
         } else {
             &[
+                "title^3.5",
                 "body^2",
-                "title^1.5",
                 "text^1.5",
                 "defs^3",
                 "code^2.5",
@@ -810,8 +1226,17 @@ pub(crate) fn build_search_body(
 
         let mut anchor_clauses: Vec<Value> = Vec::new();
         let mut hard_anchors: Vec<Value> = Vec::new();
+        let mut structural_anchors: Vec<Value> = Vec::new();
         for w in info.unicode_terms.iter().take(8) {
-            let unit = unicode_anchor_unit(w, text_fields, fuzzy_terms, docs_only);
+            let syns = info
+                .unicode_synonyms
+                .iter()
+                .find(|(k, _)| k == w)
+                .map(|(_, v)| v.as_slice());
+            let unit = unicode_anchor_unit(w, syns, text_fields, fuzzy_terms, docs_only);
+            if is_structural_identifier_anchor(w) {
+                structural_anchors.push(unit.clone());
+            }
             if is_hard_unicode_anchor(w) {
                 hard_anchors.push(unit.clone());
             }
@@ -819,6 +1244,7 @@ pub(crate) fn build_search_body(
         }
         for cg in info.clause_groups.iter().take(4) {
             let unit = clause_anchor_unit(cg, docs_only);
+            structural_anchors.push(unit.clone());
             hard_anchors.push(unit.clone());
             anchor_clauses.push(unit);
         }
@@ -835,9 +1261,35 @@ pub(crate) fn build_search_body(
                 must_clauses.push(json!({
                     "bool": { "should": anchor_clauses, "minimum_should_match": a_msm }
                 }));
+                if !structural_anchors.is_empty()
+                    && structural_anchors.len() < total_a
+                    && total_a > 2
+                {
+                    let s_len = structural_anchors.len();
+                    let s_msm = if s_len <= 2 {
+                        s_len
+                    } else {
+                        ((s_len * 2).div_ceil(3)).max(2)
+                    };
+                    must_clauses.push(json!({
+                        "bool": { "should": structural_anchors, "minimum_should_match": s_msm }
+                    }));
+                }
+            } else if !structural_anchors.is_empty() {
+                // Irreplaceable structural identifier / statutory clause guard ([Q3] + D4):
+                // structural identifiers (`_`, `::`, digits, inner camelCase, `len >= 12`) and
+                // statutory clauses (`第18条`) MUST remain mandatory on relaxation so plain
+                // prose tokens like `"Rust"` can never satisfy quorum alone!
+                let s_len = structural_anchors.len();
+                let s_msm = if s_len <= 2 {
+                    s_len
+                } else {
+                    ((s_len * 2).div_ceil(3)).max(2)
+                };
+                must_clauses.push(json!({
+                    "bool": { "should": structural_anchors, "minimum_should_match": s_msm }
+                }));
             } else if has_hard_anchors {
-                // Hard-anchor preservation (Bug D4): never demote hard anchors (`len >= 4`,
-                // `_`, `::`, digits, or statutory clauses like `第18条`) into optional `should`!
                 let hard_msm = ((hard_anchors.len() * 2) / 3).max(1);
                 must_clauses.push(json!({
                     "bool": { "should": hard_anchors, "minimum_should_match": hard_msm }
@@ -1307,6 +1759,13 @@ fn clean_snippet(raw: &str, max_chars: usize) -> String {
     format!("{cut}…")
 }
 
+fn is_metadata_only_passage_field(field: &str) -> bool {
+    matches!(
+        field,
+        "ax_format" | "kind" | "language" | "ax_locator" | "ax_path" | "path"
+    )
+}
+
 fn normalize_hits(raw_resp: &Value, cfg: &KbConfig, max_chars: usize) -> Vec<SearchHit> {
     let Some(arr) = raw_resp.pointer("/hits/hits").and_then(Value::as_array) else {
         return Vec::new();
@@ -1338,7 +1797,11 @@ fn normalize_hits(raw_resp: &Value, cfg: &KbConfig, max_chars: usize) -> Vec<Sea
                 fallback_title = sym_name.to_string();
             }
         }
-        let passage_val = item.pointer("/fields/_passage/0");
+        let passage_val = item.pointer("/fields/_passage/0").filter(|v| {
+            !v.get("field")
+                .and_then(Value::as_str)
+                .is_some_and(is_metadata_only_passage_field)
+        });
         let passage_field = passage_val
             .and_then(|v| v.get("field"))
             .and_then(Value::as_str)
@@ -3016,6 +3479,7 @@ pub(crate) fn rerank_and_dedup_hits(
         .map(|mut h| {
             let mut bonus = 0.0_f64;
             let title_low = h.title.to_lowercase();
+            let snippet_low = h.snippet.to_lowercase();
             let path_low = h.rel_path.replace('\\', "/").to_lowercase();
             let fname_low = path_low.rsplit('/').next().unwrap_or(&path_low);
             let stem_low = fname_low
@@ -3037,41 +3501,140 @@ pub(crate) fn rerank_and_dedup_hits(
                 }
             }
 
+            let mut covered_concepts = 0usize;
+            let mut title_concept_hits = 0usize;
+            let mut path_concept_hits = 0usize;
+
             for tok in &uni_low {
+                let mut matched_here = false;
+                let mut hit_title = false;
+                let mut hit_path = false;
                 if title_low == *tok || stem_low == *tok {
                     bonus += 2.5;
+                    matched_here = true;
+                    hit_title = true;
                 } else if title_low.contains(tok.as_str()) {
                     bonus += 1.5;
+                    matched_here = true;
+                    hit_title = true;
                 }
                 if fname_low.contains(tok.as_str()) {
                     bonus += 1.5;
+                    matched_here = true;
+                    hit_path = true;
                 } else if path_low.contains(tok.as_str()) {
                     bonus += 0.75;
+                    matched_here = true;
+                    hit_path = true;
+                }
+                if snippet_low.contains(tok.as_str()) {
+                    matched_here = true;
+                }
+                if !matched_here || (!hit_title && !hit_path) {
+                    if let Some((_, syns)) = info
+                        .unicode_synonyms
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(tok))
+                    {
+                        for s in syns {
+                            let sl = s.to_lowercase();
+                            if !hit_title && title_low.contains(&sl) {
+                                hit_title = true;
+                                matched_here = true;
+                            }
+                            if !hit_path && path_low.contains(&sl) {
+                                hit_path = true;
+                                matched_here = true;
+                            }
+                            if !matched_here && snippet_low.contains(&sl) {
+                                matched_here = true;
+                            }
+                        }
+                    }
+                }
+                if hit_title {
+                    title_concept_hits += 1;
+                }
+                if hit_path {
+                    path_concept_hits += 1;
+                }
+                if matched_here {
+                    covered_concepts += 1;
                 }
             }
 
             for cg in info.clause_groups.iter().take(4) {
                 if cg.iter().any(|v| h.title.contains(v.as_str())) {
                     bonus += 2.5;
+                    title_concept_hits += 1;
+                    covered_concepts += 1;
                 } else if cg.iter().any(|v| h.snippet.contains(v.as_str())) {
                     bonus += 1.5;
+                    covered_concepts += 1;
                 }
             }
 
-            for cw in info.cjk_words.iter().take(6) {
-                for v in cjk_variants(cw) {
-                    if h.title.contains(v.as_str()) {
-                        bonus += 1.2;
-                        break;
+            if info.cjk_concept_groups.is_empty() {
+                for cw in info.cjk_words.iter().take(6) {
+                    let mut hit_cw = false;
+                    for v in cjk_variants(cw) {
+                        if h.title.contains(v.as_str()) {
+                            bonus += 1.5;
+                            title_concept_hits += 1;
+                            hit_cw = true;
+                            break;
+                        }
+                    }
+                    for v in cjk_variants(cw) {
+                        if h.rel_path.contains(v.as_str()) {
+                            bonus += 1.5;
+                            path_concept_hits += 1;
+                            hit_cw = true;
+                            break;
+                        }
+                    }
+                    if hit_cw {
+                        covered_concepts += 1;
                     }
                 }
-                for v in cjk_variants(cw) {
-                    if h.rel_path.contains(v.as_str()) {
-                        bonus += 1.5;
-                        break;
+            } else {
+                for cg in info.cjk_concept_groups.iter().take(6) {
+                    let mut in_title = false;
+                    let mut in_path = false;
+                    let mut in_snippet = false;
+                    for v in cg {
+                        let vl = v.to_lowercase();
+                        if !in_title && title_low.contains(&vl) {
+                            in_title = true;
+                        }
+                        if !in_path && path_low.contains(&vl) {
+                            in_path = true;
+                        }
+                        if !in_snippet && snippet_low.contains(&vl) {
+                            in_snippet = true;
+                        }
+                    }
+                    if in_title {
+                        bonus += 2.5;
+                        title_concept_hits += 1;
+                    }
+                    if in_path {
+                        bonus += 2.0;
+                        path_concept_hits += 1;
+                    }
+                    if in_title || in_path || in_snippet {
+                        covered_concepts += 1;
                     }
                 }
             }
+
+            if covered_concepts >= 2 {
+                bonus += (covered_concepts as f64) * 3.0;
+            }
+            let scale_mult = (title_concept_hits.min(3) as f64) * 0.22
+                + (path_concept_hits.min(2) as f64) * 0.12
+                + (covered_concepts.saturating_sub(1).min(3) as f64) * 0.10;
+            bonus += h.score.abs() * scale_mult;
 
             h.score = ((h.score + bonus) * 1000.0).round() / 1000.0;
             h
@@ -3347,6 +3910,12 @@ fn execute_search_leg_on_path(
         mode_used.as_str()
     };
 
+    let has_structural = params
+        .info
+        .unicode_terms
+        .iter()
+        .any(|t| is_structural_identifier_anchor(t))
+        || !params.info.clause_groups.is_empty();
     let mut anchor_relaxed = false;
     let mut fuzzy_used = false;
     let mut initial_raw_fallback: Option<Value> = None;
@@ -3362,6 +3931,56 @@ fn execute_search_leg_on_path(
         if let Ok(r2) = run(active_mode, true, true) {
             initial_raw_fallback = Some(std::mem::replace(&mut raw, r2));
             hits = normalize_hits(&raw, cfg, req.max_chars);
+        }
+    } else if !hits.is_empty()
+        && hits.len() < req.limit.min(3)
+        && !has_structural
+        && params.info.cjk_concept_groups.len() >= 2
+    {
+        let bf_body = build_cjk_sparse_backfill_body(
+            params.q,
+            params.info,
+            req.limit,
+            active_mode,
+            params.scope,
+        );
+        if let Ok(r_bf) = client.post_search_json(params.search_path, &bf_body, timeout) {
+            let bf_hits = normalize_hits(&r_bf, cfg, req.max_chars);
+            if !bf_hits.is_empty() {
+                let max_bf = bf_hits.iter().map(|h| h.score).fold(0.0_f64, f64::max);
+                let strict_floor = max_bf * 1.45 + 30.0;
+                for sh in &mut hits {
+                    if sh.score < strict_floor {
+                        sh.score = strict_floor + sh.score * 0.01;
+                    }
+                }
+                let mut seen: HashSet<(String, String)> = hits.iter().map(hit_dedup_key).collect();
+                let mut added = false;
+                for bh in bf_hits {
+                    if seen.insert(hit_dedup_key(&bh)) {
+                        hits.push(bh);
+                        added = true;
+                    }
+                }
+                if added {
+                    anchor_relaxed = true;
+                    if let Some(bf_tot) = r_bf.pointer("/hits/total/value").and_then(Value::as_u64)
+                    {
+                        let cur_tot = raw
+                            .pointer("/hits/total/value")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if bf_tot > cur_tot {
+                            if let Some(tot_obj) = raw
+                                .pointer_mut("/hits/total")
+                                .and_then(Value::as_object_mut)
+                            {
+                                tot_obj.insert("value".to_string(), json!(bf_tot));
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4415,7 +5034,11 @@ pub(crate) fn normalize_def_hits(raw_resp: &Value, cfg: &KbConfig, limit: usize)
             _ => String::new(),
         };
 
-        let passage_val = item.pointer("/fields/_passage/0");
+        let passage_val = item.pointer("/fields/_passage/0").filter(|v| {
+            !v.get("field")
+                .and_then(Value::as_str)
+                .is_some_and(is_metadata_only_passage_field)
+        });
         let passage_field = passage_val
             .and_then(|v| v.get("field"))
             .and_then(Value::as_str)
@@ -5161,7 +5784,7 @@ group = "notes"
         let dsl = build_search_body("foo*bar?baz", &info, 5, "bm25", "docs", true, false);
         let s = dsl.to_string();
         assert!(!s.contains("\"*foo*bar?baz*\""));
-        assert!(!s.contains("\"wildcard\""));
+        assert!(!s.contains("\"*"));
 
         let fallback = build_wildcard_fallback_body(
             r"a*b?c\d.rs",
@@ -5525,15 +6148,17 @@ group = "notes"
                     assert!(sem_filter.get("filter").is_none());
                 }
             }
-            // Zero non-projectable `QueryNode::Terms` (`"terms"`) or `*wildcard*` anywhere in primary DSL.
+            // Zero non-projectable `QueryNode::Terms` (`"terms"`) or star/question `*wildcard*`
+            // metacharacters anywhere in primary DSL (`fts_terms_disjunction` uses exact
+            // metacharacter-free `wildcard` so XERJ `_passage` never highlights `ax_format`).
             let body_str = body.to_string();
             assert!(
                 !body_str.contains("\"terms\":"),
                 "non-projectable terms node leaked: {body_str}"
             );
             assert!(
-                !body_str.contains("\"wildcard\":"),
-                "wildcard node leaked into primary DSL: {body_str}"
+                !body_str.contains('*') && !body_str.contains('?'),
+                "glob metacharacter leaked into primary DSL: {body_str}"
             );
             let hyb_src = body.get("_source").and_then(Value::as_array).unwrap();
             for required in ["body", "text", "content", "code", "impl"] {
@@ -5552,7 +6177,7 @@ group = "notes"
         assert_eq!(bm25_body.get("size").and_then(Value::as_u64), Some(24));
         let bm25_str = bm25_body.to_string();
         assert!(!bm25_str.contains("\"terms\":"));
-        assert!(!bm25_str.contains("\"wildcard\":"));
+        assert!(!bm25_str.contains('*') && !bm25_str.contains('?'));
         let src_fields = bm25_body.get("_source").and_then(Value::as_array).unwrap();
         for required in [
             "ax_path",
@@ -6745,11 +7370,11 @@ exclude = ["excluded_dir/**"]
         );
         assert_eq!(concrete, vec!["wechat-jiali-docs".to_string()]);
 
-        // Verify `build_def_body` contains zero `"terms"` and zero `"wildcard"` nodes.
+        // Verify `build_def_body` contains zero `"terms"` and zero `*`/`?` glob metacharacters.
         let def_dsl =
             build_def_body("KbConfig::parse_toml", Some("fn"), Some("rs"), 20).to_string();
         assert!(!def_dsl.contains("\"terms\":"));
-        assert!(!def_dsl.contains("\"wildcard\":"));
+        assert!(!def_dsl.contains('*') && !def_dsl.contains('?'));
 
         // Mock loopback testing:
         // 1) `kb_def("parse_toml")` with `IndexRouter` symbol bitmask routes directly to `/p-core-docs/_search` (skipping `p-other-docs` and sidecars!);
@@ -7092,5 +7717,156 @@ prefix = "kb-code"
             Some("shared.md"),
             "hit corroborated across multiple queries must rank #1 under RRF"
         );
+    }
+
+    #[test]
+    fn q1_q2_q3_regressions_metadata_passage_concept_synonym_quorum_and_structural_identifiers() {
+        let cfg = KbConfig::parse_toml(
+            r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[query]
+synonyms = [
+    ["归母净利润", "股东应占溢利", "本公司权益持有人应占溢利", "net income attributable"],
+    ["资本开支", "资本支出", "capex", "capital expenditure"],
+    ["回购", "股份回购", "购回股份", "buyback"]
+]
+
+[[sources]]
+key = "invest"
+name = "Invest"
+path = "/tmp"
+prefix = "fintruth"
+group = "invest"
+"#,
+            Path::new("q123.toml"),
+        )
+        .expect("cfg");
+
+        // [Q1] `fts_terms_disjunction` emits metacharacter-free `wildcard` (`case_insensitive: false`)
+        // so XERJ `_passage` never selects `ax_format`, AND `normalize_hits` strips any metadata `_passage`.
+        let fmt_filter = fts_terms_disjunction("ax_format", DOC_FORMATS);
+        let fmt_str = fmt_filter.to_string();
+        assert!(fmt_str.contains("\"wildcard\""));
+        assert!(!fmt_str.contains("\"term\":"));
+        assert!(!fmt_str.contains('*') && !fmt_str.contains('?'));
+
+        let raw_bad_passage = json!({
+            "hits": {
+                "hits": [{
+                    "_index": "fintruth-docs",
+                    "_id": "doc1",
+                    "_score": 10.0,
+                    "_source": {
+                        "ax_path": "report.pdf",
+                        "ax_format": "pdf",
+                        "title": "Alibaba Buyback Report"
+                    },
+                    "fields": {
+                        "_passage": [{
+                            "field": "ax_format",
+                            "start_offset": 0,
+                            "end_offset": 3,
+                            "text": "pdf"
+                        }]
+                    }
+                }]
+            }
+        });
+        let hits_q1 = normalize_hits(&raw_bad_passage, &cfg, 260);
+        let h0 = hits_q1.first().expect("hit");
+        assert_ne!(
+            h0.snippet, "pdf",
+            "ax_format metadata must never pollute snippet"
+        );
+        assert_eq!(h0.snippet, "Alibaba Buyback Report");
+        assert!(
+            !h0.cite.as_deref().unwrap_or("").contains("f=ax_format"),
+            "ax_format metadata must never pollute cite URI"
+        );
+
+        // [Q2] Entity + Finance Synonym (`"英伟达 资本开支"` & `"腾讯 股东应占溢利"`):
+        // synonyms expand INSIDE the metric concept unit (including ASCII `"capex"`), while
+        // Pass 1 enforces `minimum_should_match: 2` across `[Entity, Metric_or_Synonyms]`.
+        let nvda_info = analyze_query("英伟达 资本开支", &cfg);
+        assert_eq!(nvda_info.cjk_concept_groups.len(), 2);
+        assert!(
+            nvda_info
+                .cjk_concept_groups
+                .get(1)
+                .is_some_and(|g| g.iter().any(|s| s == "capex")),
+            "metric concept group must retain ASCII synonym 'capex': {:?}",
+            nvda_info.cjk_concept_groups
+        );
+        let nvda_dsl = build_search_body(
+            "英伟达 资本开支",
+            &nvda_info,
+            6,
+            "bm25",
+            "docs",
+            true,
+            false,
+        );
+        assert_eq!(
+            nvda_dsl
+                .pointer("/query/bool/must/0/bool/minimum_should_match")
+                .and_then(Value::as_u64),
+            Some(2),
+            "2-concept entity+metric query must require both concepts (Entity AND Metric_or_Synonym): {nvda_dsl}"
+        );
+        assert!(nvda_dsl.to_string().contains("\"capex\""));
+
+        // Unspaced compound `"腾讯股东应占溢利"` also splits cleanly into 2 required concepts!
+        let unspaced_info = analyze_query("腾讯股东应占溢利", &cfg);
+        assert_eq!(unspaced_info.cjk_concept_groups.len(), 2);
+
+        // Sparse-hit backfill on `"阿里巴巴 股份回购"` keeps entity Concept 0 strict (`operator=and`)
+        // AND preserves `minimum_should_match: 2` across both concept units while relaxing metric bigrams.
+        let baba_info = analyze_query("阿里巴巴 股份回购", &cfg);
+        assert_eq!(baba_info.cjk_concept_groups.len(), 2);
+        let baba_bf =
+            build_cjk_sparse_backfill_body("阿里巴巴 股份回购", &baba_info, 6, "bm25", "docs");
+        assert_eq!(
+            baba_bf
+                .pointer("/query/bool/must/0/bool/minimum_should_match")
+                .and_then(Value::as_u64),
+            Some(2),
+            "sparse backfill must still require BOTH entity and relaxed metric concepts: {baba_bf}"
+        );
+        assert_eq!(
+            baba_bf
+                .pointer("/query/bool/must/0/bool/should/0/multi_match/operator")
+                .and_then(Value::as_str),
+            Some("and"),
+            "entity concept 0 must stay strict operator=and during sparse backfill: {baba_bf}"
+        );
+
+        // [Q3] Structural code identifier (`no_such_method_x9182`) paired with a plain >=4-char
+        // prose word (`Rust`) + CJK (`零分配性能优化`) MUST remain mandatory even on Pass 2 relaxation!
+        let adv_n09 = "no_such_method_x9182 Rust零分配性能优化";
+        let n09_info = analyze_query(adv_n09, &cfg);
+        assert!(is_structural_identifier_anchor("no_such_method_x9182"));
+        assert!(!is_structural_identifier_anchor("Rust"));
+        for scope in ["docs", "code", "all"] {
+            let relaxed = build_search_body(adv_n09, &n09_info, 6, "bm25", scope, false, true);
+            let must_arr = relaxed
+                .pointer("/query/bool/must")
+                .and_then(Value::as_array)
+                .expect("must array");
+            let has_mandatory_structural = must_arr.iter().any(|clause| {
+                let s = clause.to_string();
+                s.contains("no_such_method_x9182")
+                    && !s.contains("\"Rust\"")
+                    && clause
+                        .pointer("/bool/minimum_should_match")
+                        .and_then(Value::as_u64)
+                        == Some(1)
+            });
+            assert!(
+                has_mandatory_structural,
+                "scope={scope}: relaxed query must keep structural identifier mandatory in its own must clause: {relaxed}"
+            );
+        }
     }
 }
