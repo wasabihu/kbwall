@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 
 const CJK_START: u32 = 0x4E00;
 const CJK_END: u32 = 0x9FFF;
+const CJK_BMP_LEN: usize = (CJK_END - CJK_START + 1) as usize;
 
 const PINYIN_SYLLABLES_RAW: &str = include_str!("data/pinyin_syllables.txt");
 const PINYIN_IDX_BYTES: &[u8] = include_bytes!("data/pinyin_idx.bin");
@@ -11,29 +12,48 @@ const CJK_T2S_BYTES: &[u8] = include_bytes!("data/cjk_t2s.bin");
 
 struct CjkTables {
     syllables: Vec<&'static str>,
-    s2t: Vec<(u32, u32)>,
-    t2s: Vec<(u32, u32)>,
+    s2t_bmp: Box<[u32]>,
+    s2t_extra: Vec<(u32, u32)>,
+    t2s_bmp: Box<[u32]>,
+    t2s_extra: Vec<(u32, u32)>,
 }
 
-fn parse_pairs(bytes: &[u8]) -> Vec<(u32, u32)> {
-    let mut out = Vec::with_capacity(bytes.len() / 8);
+fn build_char_map(bytes: &[u8]) -> (Box<[u32]>, Vec<(u32, u32)>) {
+    let mut bmp = vec![0u32; CJK_BMP_LEN];
+    let mut extra = Vec::new();
     for &[a0, a1, a2, a3, b0, b1, b2, b3] in bytes.as_chunks::<8>().0 {
-        let a = u32::from_le_bytes([a0, a1, a2, a3]);
-        let b = u32::from_le_bytes([b0, b1, b2, b3]);
-        out.push((a, b));
+        let src = u32::from_le_bytes([a0, a1, a2, a3]);
+        let dst = u32::from_le_bytes([b0, b1, b2, b3]);
+        if (CJK_START..=CJK_END).contains(&src) {
+            let off = (src - CJK_START) as usize;
+            if let Some(slot) = bmp.get_mut(off) {
+                *slot = dst;
+            }
+        } else {
+            extra.push((src, dst));
+        }
     }
-    out
+    if !extra.is_empty() {
+        extra.sort_unstable_by_key(|&(k, _)| k);
+    }
+    (bmp.into_boxed_slice(), extra)
 }
 
 fn tables() -> &'static CjkTables {
     static TABLES: OnceLock<CjkTables> = OnceLock::new();
-    TABLES.get_or_init(|| CjkTables {
-        syllables: PINYIN_SYLLABLES_RAW
-            .split('\n')
-            .map(|s| s.trim_end_matches('\r'))
-            .collect(),
-        s2t: parse_pairs(CJK_S2T_BYTES),
-        t2s: parse_pairs(CJK_T2S_BYTES),
+    TABLES.get_or_init(|| {
+        let (s2t_bmp, s2t_extra) = build_char_map(CJK_S2T_BYTES);
+        let (t2s_bmp, t2s_extra) = build_char_map(CJK_T2S_BYTES);
+        CjkTables {
+            syllables: PINYIN_SYLLABLES_RAW
+                .split('\n')
+                .map(|s| s.trim_end_matches('\r'))
+                .collect(),
+            s2t_bmp,
+            s2t_extra,
+            t2s_bmp,
+            t2s_extra,
+        }
     })
 }
 
@@ -46,25 +66,50 @@ pub(crate) fn contains_cjk(text: &str) -> bool {
     text.chars().any(is_cjk_ideograph)
 }
 
-pub(crate) fn char_pinyin(ch: char) -> Option<&'static str> {
+/// Return the 1-based syllable ID in `PINYIN_IDX_BYTES` for a BMP CJK ideograph, or `0` if none.
+pub(crate) fn char_pinyin_id(ch: char) -> u16 {
     let cp = ch as u32;
     if !(CJK_START..=CJK_END).contains(&cp) {
-        return None;
+        return 0;
     }
     let off = ((cp - CJK_START) as usize) * 2;
-    let lo = *PINYIN_IDX_BYTES.get(off)?;
-    let hi = *PINYIN_IDX_BYTES.get(off + 1)?;
-    let idx = usize::from(u16::from_le_bytes([lo, hi]));
+    let Some(&lo) = PINYIN_IDX_BYTES.get(off) else {
+        return 0;
+    };
+    let Some(&hi) = PINYIN_IDX_BYTES.get(off + 1) else {
+        return 0;
+    };
+    let idx = u16::from_le_bytes([lo, hi]);
+    if idx == 0 {
+        return 0;
+    }
+    let valid = tables()
+        .syllables
+        .get(usize::from(idx))
+        .is_some_and(|s| !s.is_empty());
+    if valid {
+        idx
+    } else {
+        0
+    }
+}
+
+/// Preserved `pub(crate)` syllable lookup returning `&'static str` for a BMP CJK ideograph.
+#[allow(dead_code)]
+pub(crate) fn char_pinyin(ch: char) -> Option<&'static str> {
+    let idx = char_pinyin_id(ch);
     if idx == 0 {
         return None;
     }
     tables()
         .syllables
-        .get(idx)
+        .get(usize::from(idx))
         .copied()
         .filter(|s| !s.is_empty())
 }
 
+/// Preserved `pub(crate)` exact space-joined Pinyin helper.
+#[allow(dead_code)]
 pub(crate) fn to_pinyin_exact(text: &str) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
     for ch in text.chars() {
@@ -78,15 +123,27 @@ pub(crate) fn to_pinyin_exact(text: &str) -> Option<String> {
     }
 }
 
-fn map_chars(text: &str, pairs: &[(u32, u32)]) -> String {
+fn map_chars(text: &str, bmp: &[u32], extra: &[(u32, u32)]) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let cp = ch as u32;
-        if let Ok(idx) = pairs.binary_search_by_key(&cp, |&(k, _)| k) {
-            if let Some(&(_, mapped)) = pairs.get(idx) {
-                if let Some(mc) = char::from_u32(mapped) {
-                    out.push(mc);
-                    continue;
+        if (CJK_START..=CJK_END).contains(&cp) {
+            let off = (cp - CJK_START) as usize;
+            if let Some(&mapped) = bmp.get(off) {
+                if mapped != 0 {
+                    if let Some(mc) = char::from_u32(mapped) {
+                        out.push(mc);
+                        continue;
+                    }
+                }
+            }
+        } else if !extra.is_empty() {
+            if let Ok(idx) = extra.binary_search_by_key(&cp, |&(k, _)| k) {
+                if let Some(&(_, mapped)) = extra.get(idx) {
+                    if let Some(mc) = char::from_u32(mapped) {
+                        out.push(mc);
+                        continue;
+                    }
                 }
             }
         }
@@ -96,11 +153,13 @@ fn map_chars(text: &str, pairs: &[(u32, u32)]) -> String {
 }
 
 pub(crate) fn to_traditional(text: &str) -> String {
-    map_chars(text, &tables().s2t)
+    let t = tables();
+    map_chars(text, &t.s2t_bmp, &t.s2t_extra)
 }
 
 pub(crate) fn to_simplified(text: &str) -> String {
-    map_chars(text, &tables().t2s)
+    let t = tables();
+    map_chars(text, &t.t2s_bmp, &t.t2s_extra)
 }
 
 pub(crate) fn cjk_variants(text: &str) -> Vec<String> {
@@ -123,16 +182,56 @@ pub(crate) fn cjk_variants(text: &str) -> Vec<String> {
     out
 }
 
-const COMMON_SKIP_WORDS: &[&str] = &[
+pub(crate) const COMMON_SKIP_WORDS: &[&str] = &[
     "机制", "市场", "现在", "方式", "公司", "问题", "方法", "时间", "事件", "实践", "实现", "实例",
     "结果", "原因", "情况", "数据", "内容", "产品", "服务", "系统", "方案", "报告", "文档", "代码",
     "功能", "用户", "客户", "团队", "工作", "管理", "运营", "投资", "研究", "分析", "评估", "测试",
     "配置", "模型", "知识", "资料", "规则", "索引", "检索", "查询", "答案", "标准", "版本",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PinyinKey {
+    len: u8,
+    ids: [u16; 6],
+}
+
+fn term_pinyin_key(term: &str) -> Option<PinyinKey> {
+    let mut ids = [0u16; 6];
+    let mut count = 0usize;
+    for ch in term.chars() {
+        if count >= 6 {
+            return None;
+        }
+        let pid = char_pinyin_id(ch);
+        if pid == 0 {
+            return None;
+        }
+        if let Some(slot) = ids.get_mut(count) {
+            *slot = pid;
+        }
+        count += 1;
+    }
+    if (2..=6).contains(&count) {
+        Some(PinyinKey {
+            len: count as u8,
+            ids,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpanChar {
+    ch: char,
+    byte_start: usize,
+    byte_end: usize,
+    pinyin_id: u16,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PinyinVocab {
-    by_pinyin: HashMap<String, Vec<String>>,
+    by_pinyin: HashMap<PinyinKey, Vec<String>>,
     exact: HashSet<String>,
 }
 
@@ -146,7 +245,7 @@ impl PinyinVocab {
     pub(crate) fn build<'a>(terms: impl IntoIterator<Item = &'a str>) -> Self {
         let skip: HashSet<&str> = COMMON_SKIP_WORDS.iter().copied().collect();
         let mut exact: HashSet<String> = skip.iter().map(|s| (*s).to_string()).collect();
-        let mut by_pinyin: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_pinyin: HashMap<PinyinKey, Vec<String>> = HashMap::new();
 
         for raw in terms {
             let term = raw.trim();
@@ -160,10 +259,10 @@ impl PinyinVocab {
             for v in cjk_variants(term) {
                 exact.insert(v);
             }
-            let Some(py) = to_pinyin_exact(term) else {
+            let Some(key) = term_pinyin_key(term) else {
                 continue;
             };
-            let entry = by_pinyin.entry(py).or_default();
+            let entry = by_pinyin.entry(key).or_default();
             if !entry.iter().any(|existing| existing == term) {
                 entry.push(term.to_string());
             }
@@ -178,8 +277,16 @@ impl PinyinVocab {
         if self.by_pinyin.is_empty() {
             return (span.to_string(), Vec::new(), Vec::new());
         }
-        let chars: Vec<char> = span.chars().collect();
-        let n = chars.len();
+        let mut meta = Vec::with_capacity(span.len() / 3 + 1);
+        for (byte_start, ch) in span.char_indices() {
+            meta.push(SpanChar {
+                ch,
+                byte_start,
+                byte_end: byte_start + ch.len_utf8(),
+                pinyin_id: char_pinyin_id(ch),
+            });
+        }
+        let n = meta.len();
         if n < 2 {
             return (span.to_string(), Vec::new(), Vec::new());
         }
@@ -193,20 +300,40 @@ impl PinyinVocab {
             let mut matched = false;
             let max_w = (n - i).min(6);
             for w in (2..=max_w).rev() {
-                let seg: String = chars.get(i..i + w).into_iter().flatten().copied().collect();
-                if self.exact.contains(&seg) {
-                    out.push_str(&seg);
+                let Some(window) = meta.get(i..i + w) else {
+                    continue;
+                };
+                let (Some(first), Some(last)) = (window.first(), window.last()) else {
+                    continue;
+                };
+                let Some(seg_str) = span.get(first.byte_start..last.byte_end) else {
+                    continue;
+                };
+                if self.exact.contains(seg_str) {
+                    out.push_str(seg_str);
                     i += w;
                     matched = true;
                     break;
                 }
-                if let Some(py) = to_pinyin_exact(&seg) {
-                    if let Some(candidates) = self.by_pinyin.get(&py) {
+                let mut ids = [0u16; 6];
+                let mut all_have_py = true;
+                for (k, item) in window.iter().enumerate() {
+                    if item.pinyin_id == 0 {
+                        all_have_py = false;
+                        break;
+                    }
+                    if let Some(slot) = ids.get_mut(k) {
+                        *slot = item.pinyin_id;
+                    }
+                }
+                if all_have_py {
+                    let key = PinyinKey { len: w as u8, ids };
+                    if let Some(candidates) = self.by_pinyin.get(&key) {
                         if let Some(best) = candidates.first() {
-                            if best != &seg {
+                            if best != seg_str {
                                 out.push_str(best);
                                 corrections.push(PinyinCorrection {
-                                    from: seg,
+                                    from: seg_str.to_string(),
                                     to: best.clone(),
                                 });
                                 snapped_terms.push(best.clone());
@@ -219,8 +346,8 @@ impl PinyinVocab {
                 }
             }
             if !matched {
-                if let Some(&ch) = chars.get(i) {
-                    out.push(ch);
+                if let Some(item) = meta.get(i) {
+                    out.push(item.ch);
                 }
                 i += 1;
             }
@@ -426,6 +553,28 @@ pub(crate) fn extract_clause_groups(query: &str) -> (Vec<Vec<String>>, String) {
 mod tests {
     use super::*;
 
+    fn parse_pairs_reference(bytes: &[u8]) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(bytes.len() / 8);
+        for &[a0, a1, a2, a3, b0, b1, b2, b3] in bytes.as_chunks::<8>().0 {
+            let a = u32::from_le_bytes([a0, a1, a2, a3]);
+            let b = u32::from_le_bytes([b0, b1, b2, b3]);
+            out.push((a, b));
+        }
+        out
+    }
+
+    fn map_char_reference(ch: char, pairs: &[(u32, u32)]) -> char {
+        let cp = ch as u32;
+        if let Ok(idx) = pairs.binary_search_by_key(&cp, |&(k, _)| k) {
+            if let Some(&(_, mapped)) = pairs.get(idx) {
+                if let Some(mc) = char::from_u32(mapped) {
+                    return mc;
+                }
+            }
+        }
+        ch
+    }
+
     #[test]
     fn converts_pinyin_and_simplified_traditional_offline() {
         assert_eq!(to_pinyin_exact("知识库").as_deref(), Some("zhi shi ku"));
@@ -443,14 +592,45 @@ mod tests {
     }
 
     #[test]
+    fn flat_bmp_tables_match_reference_binary_search_for_all_20992_cjk_chars() {
+        let s2t_ref = parse_pairs_reference(CJK_S2T_BYTES);
+        let t2s_ref = parse_pairs_reference(CJK_T2S_BYTES);
+        let mut all_bmp = String::with_capacity(CJK_BMP_LEN * 3);
+        let mut exp_trad = String::with_capacity(CJK_BMP_LEN * 3);
+        let mut exp_simp = String::with_capacity(CJK_BMP_LEN * 3);
+
+        for cp in CJK_START..=CJK_END {
+            let ch = char::from_u32(cp).expect("valid BMP CJK codepoint");
+            all_bmp.push(ch);
+            exp_trad.push(map_char_reference(ch, &s2t_ref));
+            exp_simp.push(map_char_reference(ch, &t2s_ref));
+        }
+
+        assert_eq!(to_traditional(&all_bmp), exp_trad);
+        assert_eq!(to_simplified(&all_bmp), exp_simp);
+    }
+
+    #[test]
     fn snaps_homophones_while_preserving_common_words() {
-        let vocab = PinyinVocab::build(["商誉减值", "净利润", "归母净利润"]);
+        let vocab = PinyinVocab::build(["商誉减值", "净利润", "归母净利润", "知识库防火墙"]);
         let (fixed, corrs, snapped) = vocab.snap_homophones("商誉减直和机制分析");
         assert_eq!(fixed, "商誉减值和机制分析");
         assert_eq!(corrs.len(), 1);
         assert_eq!(corrs.first().map(|c| c.from.as_str()), Some("商誉减直"));
         assert_eq!(corrs.first().map(|c| c.to.as_str()), Some("商誉减值"));
         assert_eq!(snapped, vec!["商誉减值".to_string()]);
+
+        // Mixed ASCII + CJK + 6-char term + traditional exact variant preservation.
+        assert_eq!(char_pinyin_id('a'), 0);
+        assert!(char_pinyin_id('商') > 0);
+        let (fixed2, corrs2, snapped2) = vocab.snap_homophones("kbwall知识库防货墙与歸母淨利潤");
+        assert_eq!(fixed2, "kbwall知识库防火墙与歸母淨利潤");
+        assert_eq!(corrs2.len(), 1);
+        assert_eq!(
+            corrs2.first().map(|c| (c.from.as_str(), c.to.as_str())),
+            Some(("知识库防货墙", "知识库防火墙"))
+        );
+        assert_eq!(snapped2, vec!["知识库防火墙".to_string()]);
     }
 
     #[test]

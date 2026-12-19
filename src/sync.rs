@@ -1,17 +1,47 @@
-use crate::cjk::is_cjk_ideograph;
+use crate::cjk::{is_cjk_ideograph, COMMON_SKIP_WORDS};
 use crate::config::{home_dir, safe_macos_user_home, KbConfig, SourceConfig};
 use crate::http_loopback::ReadOnlyHttpClient;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_CHILD_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_SYNC_JOBS: usize = 4;
+const MAX_SYNC_JOBS: usize = 8;
+const GIT_WALK_FILE_BUDGET: usize = 10_000;
+const NON_GIT_WALK_FILE_BUDGET: usize = 25_000;
+const MAX_VOCAB_TERMS: usize = 4_000;
+const VOCAB_STRATUM_SOURCES: usize = 8;
+const VOCAB_STRATUM_FETCH_SIZE: usize = 300;
+
+/// Options controlling batch `sync_sources` execution.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SyncOptions {
+    pub(crate) dry_run: bool,
+    pub(crate) recreate: bool,
+    pub(crate) force: bool,
+    pub(crate) jobs: usize,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: false,
+            recreate: false,
+            force: false,
+            jobs: DEFAULT_SYNC_JOBS,
+        }
+    }
+}
 
 pub(crate) fn find_xerj_binary(cfg: &KbConfig) -> Result<PathBuf, String> {
     if let Some(ref p) = cfg.xerj_bin {
@@ -145,6 +175,106 @@ pub(crate) fn collect_excludes(cfg: &KbConfig, src: &SourceConfig) -> Vec<String
     excludes
 }
 
+/// Resolve `path` by canonicalizing the deepest existing ancestor and appending any
+/// not-yet-created trailing path components so symlinked roots (such as `/tmp` -> `/private/tmp`
+/// on macOS) compare consistently during nested child source detection.
+fn resolve_comparable_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(p) = cur {
+        if let Ok(canon_anc) = fs::canonicalize(p) {
+            let mut out = canon_anc;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        if let Some(name) = p.file_name() {
+            tail.push(name.to_os_string());
+            cur = p.parent();
+        } else {
+            break;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn relative_nested_child_pattern(
+    parent_raw: &Path,
+    parent_resolved: &Path,
+    child_raw: &Path,
+) -> Option<String> {
+    let rel_candidate = if let Ok(rel) = child_raw.strip_prefix(parent_raw) {
+        Some(rel.to_path_buf())
+    } else {
+        let child_resolved = resolve_comparable_path(child_raw);
+        if child_resolved == parent_resolved {
+            None
+        } else {
+            child_resolved
+                .strip_prefix(parent_resolved)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+    }?;
+
+    let mut segments: Vec<&str> = Vec::new();
+    for comp in rel_candidate.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_str()?;
+                if seg.is_empty() {
+                    return None;
+                }
+                segments.push(seg);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let pat = format!("{}/**", segments.join("/"));
+    if pat.starts_with('-')
+        || pat.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || pat.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(pat)
+}
+
+/// Collect effective `xerj autoindex --exclude` patterns for `src`, combining
+/// `cfg.global_excludes` + `src.exclude` + automatic `<rel_child_path>/**` exclusions
+/// for every configured child source residing strictly inside `src.path`.
+///
+/// Security & isolation invariant:
+/// Auto-carved child patterns are applied ONLY at `sync` time so nested opt-in vaults
+/// (`default_included = false`) are never double-indexed into a parent index, while
+/// `KbConfig::is_hit_path_blocked` continues to serve hits when querying the child source.
+pub(crate) fn collect_effective_sync_excludes(cfg: &KbConfig, src: &SourceConfig) -> Vec<String> {
+    let base = collect_excludes(cfg, src);
+    let mut seen: HashSet<String> = base.iter().cloned().collect();
+    let mut out = base;
+    let src_resolved = resolve_comparable_path(&src.path);
+
+    for other in &cfg.sources {
+        if other.key == src.key || other.path == src.path {
+            continue;
+        }
+        if let Some(pat) = relative_nested_child_pattern(&src.path, &src_resolved, &other.path) {
+            if seen.insert(pat.clone()) {
+                out.push(pat);
+            }
+        }
+    }
+    out
+}
+
 /// Build the `xerj autoindex` child command for a single configured source.
 ///
 /// Security & indexing invariants:
@@ -225,58 +355,823 @@ fn is_empty_remove_outcome(outcome: &CommandOutcome) -> bool {
         || lower.contains("no catalog run under this prefix")
 }
 
-pub(crate) fn sync_source(
-    cfg: &KbConfig,
-    client: &ReadOnlyHttpClient,
+/// Deterministic 128-bit hasher (dual-lane FNV-1a + `SplitMix64` finalizer) stable across
+/// runs, architectures, and Rust compiler upgrades.
+struct FingerprintHasher {
+    lo: u64,
+    hi: u64,
+}
+
+impl FingerprintHasher {
+    fn new() -> Self {
+        Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    fn update_bytes(&mut self, bytes: &[u8]) {
+        self.update_u64(bytes.len() as u64);
+        for &b in bytes {
+            self.lo ^= u64::from(b);
+            self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+            self.hi = self
+                .hi
+                .rotate_left(7)
+                .wrapping_add(u64::from(b))
+                .wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+    }
+
+    fn update_str(&mut self, s: &str) {
+        self.update_bytes(s.as_bytes());
+    }
+
+    fn update_u64(&mut self, v: u64) {
+        let b = v.to_le_bytes();
+        for x in b {
+            self.lo ^= u64::from(x);
+            self.lo = self.lo.wrapping_mul(0x0000_0100_0000_01b3);
+            self.hi = self
+                .hi
+                .rotate_left(5)
+                .wrapping_add(u64::from(x))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+
+    fn update_u128(&mut self, v: u128) {
+        self.update_u64(v as u64);
+        self.update_u64((v >> 64) as u64);
+    }
+
+    fn finish_hex(&self) -> String {
+        let a = mix64(self.lo ^ self.hi.rotate_left(17));
+        let b = mix64(self.hi ^ self.lo.rotate_left(31));
+        format!("v1:{a:016x}{b:016x}")
+    }
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn system_time_ns(t: SystemTime) -> u128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos(),
+        Err(e) => u128::MAX.wrapping_sub(e.duration().as_nanos()),
+    }
+}
+
+fn metadata_mtime_ns(meta: &fs::Metadata) -> u128 {
+    meta.modified().map_or(0, system_time_ns)
+}
+
+struct WalkExcludeMatcher {
+    rel_dir_prefixes: HashSet<String>,
+    any_depth_dirs: HashSet<String>,
+    file_patterns: Vec<String>,
+}
+
+impl WalkExcludeMatcher {
+    fn new(excludes: &[String]) -> Self {
+        let mut rel_dir_prefixes = HashSet::new();
+        let mut file_patterns = Vec::new();
+
+        for raw in excludes {
+            let mut pat = raw.trim().replace('\\', "/").to_ascii_lowercase();
+            while let Some(s) = pat.strip_prefix("./") {
+                pat = s.to_string();
+            }
+            pat = pat.trim_start_matches('/').to_string();
+            if pat.is_empty() {
+                continue;
+            }
+            if let Some(dir_prefix) = pat.strip_suffix("/**").or_else(|| pat.strip_suffix('/')) {
+                if !dir_prefix.is_empty() && !dir_prefix.contains('*') && !dir_prefix.contains('?')
+                {
+                    rel_dir_prefixes.insert(dir_prefix.to_string());
+                    continue;
+                }
+            }
+            file_patterns.push(pat);
+        }
+
+        Self {
+            rel_dir_prefixes,
+            any_depth_dirs: HashSet::new(),
+            file_patterns,
+        }
+    }
+
+    /// Hash root `.gitignore` and absorb non-wildcard, non-negated directory ignore rules
+    /// so `.gitignore`d bulk folders (matching `xerj autoindex`) are skipped in O(1).
+    fn absorb_root_gitignore(&mut self, root: &Path, hasher: &mut FingerprintHasher) {
+        let gi_path = root.join(".gitignore");
+        hasher.update_str("root-gitignore");
+        let Ok(meta) = fs::symlink_metadata(&gi_path) else {
+            hasher.update_u64(0);
+            return;
+        };
+        hasher.update_u64(1);
+        hasher.update_u64(meta.len());
+        hasher.update_u128(metadata_mtime_ns(&meta));
+        if !meta.is_file() || meta.len() > 65_536 {
+            return;
+        }
+        let Ok(bytes) = fs::read(&gi_path) else {
+            return;
+        };
+        hasher.update_bytes(&bytes);
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+
+        let mut negated_roots: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                let clean = neg.trim_matches('/').to_ascii_lowercase();
+                if !clean.is_empty() {
+                    negated_roots.push(clean);
+                }
+            }
+        }
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('!')
+                || trimmed.contains('*')
+                || trimmed.contains('?')
+                || trimmed.contains('[')
+            {
+                continue;
+            }
+            let clean = trimmed
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            let has_negation = negated_roots.iter().any(|n| {
+                n == &clean
+                    || n.starts_with(&format!("{clean}/"))
+                    || clean.starts_with(&format!("{n}/"))
+            });
+            if has_negation {
+                continue;
+            }
+            self.rel_dir_prefixes.insert(clean.clone());
+            if !trimmed.starts_with('/') && !clean.contains('/') {
+                self.any_depth_dirs.insert(clean);
+            }
+        }
+    }
+
+    fn is_dir_excluded(&self, dir_name: &str, rel_path: &str) -> bool {
+        if is_always_skipped_dir(dir_name) {
+            return true;
+        }
+        let name_lower = dir_name.to_ascii_lowercase();
+        if self.any_depth_dirs.contains(&name_lower) {
+            return true;
+        }
+        let rel_lower = rel_path.to_ascii_lowercase();
+        if self.rel_dir_prefixes.contains(&rel_lower) {
+            return true;
+        }
+        let dir_probe = format!("{rel_lower}/__probe__");
+        self.file_patterns.iter().any(|p| {
+            p.contains('/') && crate::config::path_matches_glob(&dir_probe, &name_lower, p)
+        })
+    }
+
+    fn is_file_excluded(&self, file_name: &str, rel_path: &str) -> bool {
+        let name_lower = file_name.to_ascii_lowercase();
+        for pat in &self.file_patterns {
+            if !pat.contains('/') {
+                if simple_wildcard_match_bytes(pat.as_bytes(), name_lower.as_bytes()) {
+                    return true;
+                }
+            } else if crate::config::path_matches_glob(rel_path, file_name, pat) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn is_always_skipped_dir(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "target"
+            | "node_modules"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".cache"
+    ) || name.starts_with(".venv")
+}
+
+/// Zero-allocation byte-level `*` and `?` wildcard matcher on already-lowercased strings.
+fn simple_wildcard_match_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let mut pat_idx = 0usize;
+    let mut txt_idx = 0usize;
+    let mut wildcard_pos: Option<usize> = None;
+    let mut backtrack_pos = 0usize;
+
+    while txt_idx < text.len() {
+        if let Some(&pb) = pat.get(pat_idx) {
+            if pb == b'?' || Some(&pb) == text.get(txt_idx) {
+                pat_idx += 1;
+                txt_idx += 1;
+                continue;
+            }
+            if pb == b'*' {
+                wildcard_pos = Some(pat_idx);
+                pat_idx += 1;
+                backtrack_pos = txt_idx;
+                continue;
+            }
+        }
+        if let Some(sp) = wildcard_pos {
+            pat_idx = sp + 1;
+            backtrack_pos += 1;
+            txt_idx = backtrack_pos;
+        } else {
+            return false;
+        }
+    }
+    while pat.get(pat_idx) == Some(&b'*') {
+        pat_idx += 1;
+    }
+    pat_idx == pat.len()
+}
+
+fn is_git_indexable_text_or_doc(file_name: &str) -> bool {
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        let lower = file_name.to_ascii_lowercase();
+        return matches!(
+            lower.as_str(),
+            "readme"
+                | "license"
+                | "copying"
+                | "makefile"
+                | "dockerfile"
+                | "justfile"
+                | "procfile"
+                | "gemfile"
+                | "rakefile"
+        );
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    matches!(
+        ext_lower.as_str(),
+        "md" | "markdown"
+            | "mdx"
+            | "pdf"
+            | "docx"
+            | "pptx"
+            | "xlsx"
+            | "epub"
+            | "txt"
+            | "html"
+            | "htm"
+            | "rst"
+            | "adoc"
+            | "org"
+            | "tex"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "jsonl"
+            | "xml"
+            | "py"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "rs"
+            | "go"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "swift"
+            | "java"
+            | "kt"
+            | "kts"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hpp"
+            | "rb"
+            | "php"
+            | "cs"
+            | "scala"
+            | "lua"
+            | "zig"
+            | "sol"
+            | "sql"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "plist"
+            | "css"
+            | "scss"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "vue"
+            | "svelte"
+    )
+}
+
+#[derive(Default)]
+struct TreeStats {
+    file_count: u64,
+    total_bytes: u64,
+    max_mtime_ns: u128,
+    entries_xor: u64,
+    entries_sum: u64,
+}
+
+impl TreeStats {
+    fn record_file(&mut self, rel_path: &str, len: u64, mtime_ns: u128) {
+        self.file_count = self.file_count.saturating_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        if mtime_ns > self.max_mtime_ns {
+            self.max_mtime_ns = mtime_ns;
+        }
+        let mut h = FingerprintHasher::new();
+        h.update_str(rel_path);
+        h.update_u64(len);
+        h.update_u128(mtime_ns);
+        let d = mix64(h.lo ^ h.hi);
+        self.entries_xor ^= d;
+        self.entries_sum = self.entries_sum.wrapping_add(d);
+    }
+}
+
+/// Walk working tree recording commutative file metadata stats.
+///
+/// - When `abort_on_exceed` is `true` (non-Git directories), exceeding `max_files` returns `None`
+///   so `sync_sources` safely falls back to `xerj autoindex`.
+/// - When `abort_on_exceed` is `false` (Git working trees, already anchored by `.git/HEAD` +
+///   `.git/index` + top/1-level dir mtimes), traversal stops deterministically at `max_files`.
+fn walk_tree_stats(
+    root: &Path,
+    matcher: &WalkExcludeMatcher,
+    only_text_or_doc: bool,
+    max_files: usize,
+    abort_on_exceed: bool,
+) -> Option<TreeStats> {
+    let mut stats = TreeStats::default();
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+
+    while let Some((dir_path, rel_prefix)) = stack.pop() {
+        let entries = fs::read_dir(&dir_path).ok()?;
+        let mut subdirs: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut files: Vec<(String, PathBuf, String)> = Vec::new();
+
+        for ent_res in entries {
+            let Ok(ent) = ent_res else {
+                continue;
+            };
+            let os_name = ent.file_name();
+            let Some(name_str) = os_name.to_str() else {
+                continue;
+            };
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel_prefix}/{name_str}")
+            };
+            if ft.is_dir() {
+                if !matcher.is_dir_excluded(name_str, &rel) {
+                    subdirs.push((name_str.to_string(), ent.path(), rel));
+                }
+            } else if ft.is_file() {
+                if only_text_or_doc && !is_git_indexable_text_or_doc(name_str) {
+                    continue;
+                }
+                if !matcher.is_file_excluded(name_str, &rel) {
+                    files.push((name_str.to_string(), ent.path(), rel));
+                }
+            }
+        }
+
+        let current_count = stats.file_count as usize;
+        if current_count.saturating_add(files.len()) > max_files {
+            if abort_on_exceed {
+                return None;
+            }
+            // Sort only at the budget boundary so capped Git walks remain 100% deterministic.
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+
+        for (_, fpath, rel) in files {
+            if (stats.file_count as usize) >= max_files {
+                if abort_on_exceed {
+                    return None;
+                }
+                return Some(stats);
+            }
+            if let Ok(meta) = fs::symlink_metadata(&fpath) {
+                stats.record_file(&rel, meta.len(), metadata_mtime_ns(&meta));
+            }
+        }
+
+        if (stats.file_count as usize) >= max_files {
+            if abort_on_exceed {
+                return None;
+            }
+            return Some(stats);
+        }
+
+        // Push in reverse sorted order so stack pops subdirectories in ascending lexical order.
+        subdirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, dpath, rel) in subdirs {
+            stack.push((dpath, rel));
+        }
+    }
+
+    Some(stats)
+}
+
+fn resolve_git_dir(canonical_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = canonical_root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() && meta.len() <= 4096 {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+        let p = Path::new(rest);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            canonical_root.join(p)
+        }
+    } else {
+        return None;
+    };
+
+    let common_file = git_dir.join("commondir");
+    let common_dir = if let Ok(cmeta) = fs::symlink_metadata(&common_file) {
+        if cmeta.is_file() && cmeta.len() <= 4096 {
+            if let Ok(raw) = fs::read_to_string(&common_file) {
+                let trimmed = raw.trim();
+                let p = Path::new(trimmed);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    git_dir.join(p)
+                }
+            } else {
+                git_dir.clone()
+            }
+        } else {
+            git_dir.clone()
+        }
+    } else {
+        git_dir.clone()
+    };
+
+    Some((git_dir, common_dir))
+}
+
+fn is_safe_relative_ref(ref_rel: &str) -> bool {
+    !ref_rel.is_empty()
+        && !Path::new(ref_rel).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+fn hash_optional_small_file(hasher: &mut FingerprintHasher, tag: &str, path: &Path) {
+    hasher.update_str(tag);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        hasher.update_u64(1);
+        hasher.update_u64(meta.len());
+        hasher.update_u128(metadata_mtime_ns(&meta));
+        if meta.is_file() && meta.len() <= 4096 {
+            if let Ok(bytes) = fs::read(path) {
+                hasher.update_bytes(&bytes);
+            }
+        }
+    } else {
+        hasher.update_u64(0);
+    }
+}
+
+fn hash_optional_stat(hasher: &mut FingerprintHasher, tag: &str, path: &Path) {
+    hasher.update_str(tag);
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        hasher.update_u64(1);
+        hasher.update_u64(meta.len());
+        hasher.update_u128(metadata_mtime_ns(&meta));
+    } else {
+        hasher.update_u64(0);
+    }
+}
+
+/// Compute a fast deterministic pure-Rust source fingerprint (zero subprocesses).
+/// Returns `None` if directory state cannot be read or exceeds non-Git safety bounds.
+fn compute_source_fingerprint(
+    engine_url: &str,
     src: &SourceConfig,
-    dry_run: bool,
-    recreate: bool,
-) -> Value {
+    canonical_path: &Path,
+    effective_excludes: &[String],
+) -> Option<String> {
+    let mut hasher = FingerprintHasher::new();
+    hasher.update_str("kbwall-sync-fp-v1");
+    hasher.update_str(engine_url);
+    hasher.update_bytes(canonical_path.as_os_str().as_encoded_bytes());
+    hasher.update_str(&src.prefix);
+    hasher.update_u64(u64::from(src.uses_code_analyzer()));
+    hasher.update_str(src.plan.as_deref().unwrap_or(""));
+    hasher.update_u64(u64::from(src.max_file_mb.unwrap_or(0)));
+    hasher.update_u64(effective_excludes.len() as u64);
+    for ex in effective_excludes {
+        hasher.update_str(ex);
+    }
+
+    let mut matcher = WalkExcludeMatcher::new(effective_excludes);
+
+    if let Some((git_dir, common_dir)) = resolve_git_dir(canonical_path) {
+        hasher.update_str("mode:git");
+        matcher.absorb_root_gitignore(canonical_path, &mut hasher);
+        let head_path = git_dir.join("HEAD");
+        let head_meta = fs::symlink_metadata(&head_path).ok()?;
+        if !head_meta.is_file() || head_meta.len() > 4096 {
+            return None;
+        }
+        let head_bytes = fs::read(&head_path).ok()?;
+        hasher.update_bytes(&head_bytes);
+
+        if let Ok(head_str) = std::str::from_utf8(&head_bytes) {
+            if let Some(ref_part) = head_str.trim().strip_prefix("ref:") {
+                let ref_rel = ref_part.trim();
+                if is_safe_relative_ref(ref_rel) {
+                    hash_optional_small_file(&mut hasher, "git-ref-local", &git_dir.join(ref_rel));
+                    if common_dir != git_dir {
+                        hash_optional_small_file(
+                            &mut hasher,
+                            "git-ref-common",
+                            &common_dir.join(ref_rel),
+                        );
+                    }
+                }
+            }
+        }
+
+        hash_optional_stat(&mut hasher, "packed-refs", &git_dir.join("packed-refs"));
+        if common_dir != git_dir {
+            hash_optional_stat(
+                &mut hasher,
+                "common-packed-refs",
+                &common_dir.join("packed-refs"),
+            );
+        }
+        hash_optional_stat(&mut hasher, "git-index", &git_dir.join("index"));
+
+        // Top-level & 1-level directory mtime_ns check.
+        let root_meta = fs::symlink_metadata(canonical_path).ok()?;
+        hasher.update_u128(metadata_mtime_ns(&root_meta));
+        let mut dir_xor = 0u64;
+        let mut dir_sum = 0u64;
+        let mut dir_count = 0u64;
+        if let Ok(entries) = fs::read_dir(canonical_path) {
+            for ent in entries.flatten() {
+                let os_name = ent.file_name();
+                let Some(name_str) = os_name.to_str() else {
+                    continue;
+                };
+                if ent.file_type().is_ok_and(|ft| ft.is_dir())
+                    && !matcher.is_dir_excluded(name_str, name_str)
+                {
+                    if let Ok(dmeta) = ent.metadata() {
+                        let mut dh = FingerprintHasher::new();
+                        dh.update_str(name_str);
+                        dh.update_u128(metadata_mtime_ns(&dmeta));
+                        let v = mix64(dh.lo ^ dh.hi);
+                        dir_xor ^= v;
+                        dir_sum = dir_sum.wrapping_add(v);
+                        dir_count = dir_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        hasher.update_u64(dir_count);
+        hasher.update_u64(dir_xor);
+        hasher.update_u64(dir_sum);
+
+        let tree = walk_tree_stats(canonical_path, &matcher, true, GIT_WALK_FILE_BUDGET, false)?;
+        hasher.update_u64(tree.file_count);
+        hasher.update_u64(tree.total_bytes);
+        hasher.update_u128(tree.max_mtime_ns);
+        hasher.update_u64(tree.entries_xor);
+        hasher.update_u64(tree.entries_sum);
+    } else {
+        hasher.update_str("mode:dir");
+        let root_meta = fs::symlink_metadata(canonical_path).ok()?;
+        hasher.update_u128(metadata_mtime_ns(&root_meta));
+        let tree = walk_tree_stats(
+            canonical_path,
+            &matcher,
+            false,
+            NON_GIT_WALK_FILE_BUDGET,
+            true,
+        )?;
+        hasher.update_u64(tree.file_count);
+        hasher.update_u64(tree.total_bytes);
+        hasher.update_u128(tree.max_mtime_ns);
+        hasher.update_u64(tree.entries_xor);
+        hasher.update_u64(tree.entries_sum);
+    }
+
+    Some(hasher.finish_hex())
+}
+
+fn default_fingerprint_cache_path() -> PathBuf {
+    if let Ok(kb_home) = env::var("KBWALL_HOME") {
+        let trimmed = kb_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache/kbwall/sync_fingerprints.json");
+        }
+    }
+    let candidate = home_dir().join(".cache/kbwall/sync_fingerprints.json");
+    if candidate.is_file() {
+        return candidate;
+    }
+    if let Some(mac_home) = safe_macos_user_home() {
+        let mac_fallback = mac_home.join(".cache/kbwall/sync_fingerprints.json");
+        if mac_fallback.is_file() {
+            return mac_fallback;
+        }
+    }
+    candidate
+}
+
+fn fingerprint_cache_key(engine_url: &str, src: &SourceConfig, canonical_path: &Path) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        engine_url,
+        src.key,
+        src.prefix,
+        canonical_path.display()
+    )
+}
+
+fn load_fingerprint_map(path: &Path) -> BTreeMap<String, String> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+        if let Some(entries) = val.get("entries").and_then(Value::as_object) {
+            return entries
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+        }
+        if let Some(flat) = val.as_object() {
+            return flat
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect();
+        }
+    }
+    BTreeMap::new()
+}
+
+fn save_fingerprint_updates_atomic(path: &Path, updates: &[(String, String)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut map = load_fingerprint_map(path);
+    for (k, v) in updates {
+        map.insert(k.clone(), v.clone());
+    }
+    let payload = json!({
+        "version": 1,
+        "entries": map,
+    });
+    let Ok(encoded) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        drop(fs::create_dir_all(parent));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sync_fingerprints.json");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    if fs::write(&tmp_path, encoded).is_ok() && fs::rename(&tmp_path, path).is_err() {
+        drop(fs::remove_file(&tmp_path));
+    }
+}
+
+/// Query `/_cat/indices?format=json` once and return keys of configured sources that currently
+/// have `>= 1` existing index on the node. Fails closed (returns empty set) on any error.
+fn fetch_sources_with_existing_indices<'a>(
+    cfg: &'a KbConfig,
+    client: &ReadOnlyHttpClient,
+) -> HashSet<&'a str> {
+    let mut active = HashSet::new();
+    let Ok(Value::Array(rows)) =
+        client.get_json("/_cat/indices?format=json", Duration::from_secs(4))
+    else {
+        return active;
+    };
+    for row in &rows {
+        let Some(idx_name) = row.get("index").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(owner) = cfg.match_index_owner(idx_name) {
+            active.insert(owner.key.as_str());
+        } else {
+            for src in &cfg.sources {
+                if idx_name == src.prefix {
+                    active.insert(src.key.as_str());
+                }
+            }
+        }
+    }
+    active
+}
+
+fn validate_source_canonical_dir(src: &SourceConfig) -> Result<PathBuf, Value> {
     let canonical_path = match fs::canonicalize(&src.path) {
         Ok(p) if p.is_dir() => p,
         Ok(p) => {
-            return json!({
+            return Err(json!({
                 "ok": false,
                 "target": src.key,
                 "prefix": src.prefix,
                 "error": format!("Source path is not a directory: {}", p.display())
-            });
+            }));
         }
         Err(e) => {
-            return json!({
+            return Err(json!({
                 "ok": false,
                 "target": src.key,
                 "prefix": src.prefix,
                 "error": format!("Directory does not exist or cannot be accessed ({}): {e}", src.path.display())
-            });
+            }));
         }
     };
     if canonical_path.to_string_lossy().starts_with('-') {
-        return json!({
+        return Err(json!({
             "ok": false,
             "target": src.key,
             "prefix": src.prefix,
             "error": format!("Refusing source path starting with '-': {}", canonical_path.display())
-        });
+        }));
     }
-    let binary = match find_xerj_binary(cfg) {
-        Ok(b) => b,
-        Err(e) => {
-            return json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e });
-        }
-    };
-    if !client.health_check(Duration::from_secs(2)) {
-        return json!({
-            "ok": false,
-            "target": src.key,
-            "prefix": src.prefix,
-            "error": format!("Search engine is offline at {}", client.url())
-        });
-    }
+    Ok(canonical_path)
+}
 
+fn execute_autoindex_for_source(
+    binary: &Path,
+    engine_url: &str,
+    src: &SourceConfig,
+    canonical_path: &Path,
+    excludes: &[String],
+    dry_run: bool,
+    recreate: bool,
+) -> Value {
     let timeout = Duration::from_secs(src.sync_timeout_secs);
     if recreate && !dry_run {
-        let mut rm_cmd = build_autoindex_remove_command(&binary, client.url(), &src.prefix);
+        let mut rm_cmd = build_autoindex_remove_command(binary, engine_url, &src.prefix);
         match run_with_timeout(&mut rm_cmd, timeout) {
             Ok(rm_out) if rm_out.timed_out => {
                 return json!({
@@ -314,14 +1209,13 @@ pub(crate) fn sync_source(
         }
     }
 
-    let excludes = collect_excludes(cfg, src);
     let run_once = |fresh: bool| -> Result<CommandOutcome, String> {
         let mut cmd = build_autoindex_command(
-            &binary,
-            &canonical_path,
-            client.url(),
+            binary,
+            canonical_path,
+            engine_url,
             src,
-            &excludes,
+            excludes,
             dry_run,
             fresh,
         );
@@ -401,61 +1295,703 @@ pub(crate) fn sync_source(
     })
 }
 
-/// Refresh the optional local CJK homophone vocabulary file from indexed document titles.
-pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
-    let Some(ref vocab_path) = cfg.vocab_file else {
-        return;
+pub(crate) fn sync_source(
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    src: &SourceConfig,
+    dry_run: bool,
+    recreate: bool,
+) -> Value {
+    let opts = SyncOptions {
+        dry_run,
+        recreate,
+        force: true,
+        jobs: 1,
     };
-    let prefixes: Vec<String> = cfg
-        .sources
-        .iter()
-        .map(|s| format!("{}-*", s.prefix))
-        .collect();
-    if prefixes.is_empty() {
-        return;
+    sync_sources(cfg, client, &[src], &opts)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": "no sync result" }))
+}
+
+/// Batch sync `selected` sources with a single engine health check, pure-Rust dirty-fingerprint
+/// fast-skip verified against live `/_cat/indices`, automatic nested-child carving, and
+/// bounded `std::thread::scope` parallel execution in deterministic input order.
+pub(crate) fn sync_sources(
+    cfg: &KbConfig,
+    client: &ReadOnlyHttpClient,
+    selected: &[&SourceConfig],
+    opts: &SyncOptions,
+) -> Vec<Value> {
+    let cache_path = default_fingerprint_cache_path();
+    sync_sources_with_cache(cfg, client, selected, opts, &cache_path)
+}
+
+struct SyncWorkerOutcome {
+    orig_idx: usize,
+    value: Value,
+    fp_update: Option<(String, String)>,
+}
+
+fn sync_sources_with_cache<'a>(
+    cfg: &'a KbConfig,
+    client: &ReadOnlyHttpClient,
+    selected: &[&'a SourceConfig],
+    opts: &SyncOptions,
+    cache_path: &Path,
+) -> Vec<Value> {
+    if selected.is_empty() {
+        return Vec::new();
     }
-    let path = format!(
-        "/{}/_search?strict_unknown_fields=false&ignore_unavailable=true",
-        prefixes.join(",")
-    );
-    let body = json!({
-        "size": 400,
-        "_source": ["title"],
-        "query": { "match_all": {} }
-    });
-    let Ok(resp) = client.post_search_json(&path, &body, Duration::from_secs(10)) else {
-        return;
-    };
-    let mut terms: BTreeSet<String> = BTreeSet::new();
-    if let Some(hits) = resp.pointer("/hits/hits").and_then(Value::as_array) {
-        for h in hits {
-            if let Some(title) = h.pointer("/_source/title").and_then(Value::as_str) {
-                let mut cur = String::new();
-                for ch in title.chars() {
-                    if is_cjk_ideograph(ch) {
-                        cur.push(ch);
-                    } else {
-                        let len = cur.chars().count();
-                        if (2..=5).contains(&len) {
-                            terms.insert(cur.clone());
-                        }
-                        cur.clear();
-                    }
-                }
-                let len = cur.chars().count();
-                if (2..=5).contains(&len) {
-                    terms.insert(cur);
+
+    let mut results: Vec<Option<Value>> = vec![None; selected.len()];
+    let mut valid: Vec<(usize, &'a SourceConfig, PathBuf, Vec<String>)> =
+        Vec::with_capacity(selected.len());
+
+    for (idx, &src) in selected.iter().enumerate() {
+        match validate_source_canonical_dir(src) {
+            Ok(canon) => {
+                let excludes = collect_effective_sync_excludes(cfg, src);
+                valid.push((idx, src, canon, excludes));
+            }
+            Err(err_val) => {
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(err_val);
                 }
             }
         }
     }
-    if terms.is_empty() {
+
+    if valid.is_empty() {
+        return results.into_iter().flatten().collect();
+    }
+
+    let can_fast_skip = !opts.force && !opts.recreate && !opts.dry_run;
+    let worker_limit = opts.jobs.clamp(1, MAX_SYNC_JOBS);
+
+    // When fast-skip is disabled (`force`, `recreate`, or `dry_run`), preserve `sync_source`'s
+    // exact fail-closed check order (`dir` -> `find_xerj_binary` -> `health_check`).
+    let prechecked_binary = if can_fast_skip {
+        None
+    } else {
+        match find_xerj_binary(cfg) {
+            Ok(bin) => Some(bin),
+            Err(e) => {
+                for (idx, src, _, _) in &valid {
+                    if let Some(slot) = results.get_mut(*idx) {
+                        *slot = Some(
+                            json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e }),
+                        );
+                    }
+                }
+                return results.into_iter().flatten().collect();
+            }
+        }
+    };
+
+    // Single batch health check instead of N separate HTTP round-trips.
+    if !client.health_check(Duration::from_secs(2)) {
+        let offline_msg = format!("Search engine is offline at {}", client.url());
+        for (idx, src, _, _) in &valid {
+            if let Some(slot) = results.get_mut(*idx) {
+                *slot = Some(json!({
+                    "ok": false,
+                    "target": src.key,
+                    "prefix": src.prefix,
+                    "error": offline_msg,
+                }));
+            }
+        }
+        return results.into_iter().flatten().collect();
+    }
+
+    let engine_url = client.url();
+    let mut dirty: Vec<(usize, &'a SourceConfig, PathBuf, Vec<String>)> =
+        Vec::with_capacity(valid.len());
+
+    if can_fast_skip {
+        let saved_map = load_fingerprint_map(cache_path);
+        let live_sources = fetch_sources_with_existing_indices(cfg, client);
+
+        let fp_workers = worker_limit.min(valid.len());
+        let computed_fps: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; valid.len()]);
+        let cursor = AtomicUsize::new(0);
+
+        thread::scope(|s| {
+            for _ in 0..fp_workers {
+                s.spawn(|| loop {
+                    let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, src, canon, excludes)) = valid.get(pos) else {
+                        break;
+                    };
+                    let fp = compute_source_fingerprint(engine_url, src, canon, excludes);
+                    if let Ok(mut guard) = computed_fps.lock() {
+                        if let Some(slot) = guard.get_mut(pos) {
+                            *slot = fp;
+                        }
+                    }
+                });
+            }
+        });
+
+        let fps = computed_fps.into_inner().unwrap_or_default();
+        for (pos, (idx, src, canon, excludes)) in valid.into_iter().enumerate() {
+            let cur_fp = fps.get(pos).and_then(Option::as_ref);
+            let cache_key = fingerprint_cache_key(engine_url, src, &canon);
+            let matches_saved = cur_fp.is_some_and(|fp| saved_map.get(&cache_key) == Some(fp));
+            let has_live_index = live_sources.contains(src.key.as_str());
+
+            if matches_saved && has_live_index {
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some(json!({
+                        "ok": true,
+                        "target": src.key,
+                        "name": src.name,
+                        "prefix": src.prefix,
+                        "group": src.group,
+                        "skipped": true,
+                        "exit_code": 0,
+                        "reason": "unchanged_fast_skip",
+                        "error": ""
+                    }));
+                }
+            } else {
+                dirty.push((idx, src, canon, excludes));
+            }
+        }
+    } else {
+        dirty = valid;
+    }
+
+    if dirty.is_empty() {
+        return results.into_iter().flatten().collect();
+    }
+
+    let binary = match prechecked_binary {
+        Some(b) => b,
+        None => match find_xerj_binary(cfg) {
+            Ok(b) => b,
+            Err(e) => {
+                for (idx, src, _, _) in &dirty {
+                    if let Some(slot) = results.get_mut(*idx) {
+                        *slot = Some(
+                            json!({ "ok": false, "target": src.key, "prefix": src.prefix, "error": e }),
+                        );
+                    }
+                }
+                return results.into_iter().flatten().collect();
+            }
+        },
+    };
+
+    let sync_workers = worker_limit.min(dirty.len());
+    let dirty_outcomes: Mutex<Vec<Option<SyncWorkerOutcome>>> =
+        Mutex::new((0..dirty.len()).map(|_| None).collect());
+    let sync_cursor = AtomicUsize::new(0);
+
+    thread::scope(|s| {
+        for _ in 0..sync_workers {
+            let binary_ref = &binary;
+            let dirty_ref = &dirty;
+            let outcomes_ref = &dirty_outcomes;
+            let cursor_ref = &sync_cursor;
+            s.spawn(move || loop {
+                let pos = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                let Some((orig_idx, src, canon, excludes)) = dirty_ref.get(pos) else {
+                    break;
+                };
+                let value = execute_autoindex_for_source(
+                    binary_ref,
+                    engine_url,
+                    src,
+                    canon,
+                    excludes,
+                    opts.dry_run,
+                    opts.recreate,
+                );
+                let ok = value.get("ok").and_then(Value::as_bool) == Some(true);
+                let fp_update = if ok && !opts.dry_run {
+                    compute_source_fingerprint(engine_url, src, canon, excludes)
+                        .map(|fp| (fingerprint_cache_key(engine_url, src, canon), fp))
+                } else {
+                    None
+                };
+                if let Ok(mut guard) = outcomes_ref.lock() {
+                    if let Some(slot) = guard.get_mut(pos) {
+                        *slot = Some(SyncWorkerOutcome {
+                            orig_idx: *orig_idx,
+                            value,
+                            fp_update,
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let mut fp_updates: Vec<(String, String)> = Vec::new();
+    for item in dirty_outcomes
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(slot) = results.get_mut(item.orig_idx) {
+            *slot = Some(item.value);
+        }
+        if let Some(kv) = item.fp_update {
+            fp_updates.push(kv);
+        }
+    }
+
+    if !opts.dry_run && !fp_updates.is_empty() {
+        save_fingerprint_updates_atomic(cache_path, &fp_updates);
+    }
+
+    results.into_iter().flatten().collect()
+}
+
+/// Strong Chinese conjunctions and structural particles that always delimit distinct noun phrases.
+const CJK_STRONG_SPLIT_PARTICLES: &[char] = &[
+    '的', '与', '與', '和', '及', '之', '了', '或', '并', '並', '把', '被', '让', '讓', '给', '給',
+];
+
+/// Prepositional / positional particles that delimit clauses inside long (`> 6` char) CJK runs
+/// while remaining valid inside short `2..=5` char proper nouns (e.g. `中芯国际`, `自由现金流`, `对赌协议`).
+const CJK_LONG_RUN_PARTICLES: &[char] = &['在', '对', '對', '中', '从', '從', '向', '由'];
+
+/// Generic document-title meta suffixes/prefixes trimmed from long (`>= 6` char) compounds
+/// so titles like `说服力与方案工作流资料` extract `说服力` and `工作流` rather than dropping or truncating.
+const GENERIC_TITLE_META_WORDS: &[&str] = &[
+    "指南", "手册", "教程", "笔记", "总结", "复盘", "清单", "规范", "说明", "汇总", "模板", "目录",
+    "概览", "大纲", "讲义", "合集",
+];
+
+fn is_skip_or_meta_word(word: &str, skip_set: &HashSet<&str>) -> bool {
+    skip_set.contains(word) || GENERIC_TITLE_META_WORDS.contains(&word)
+}
+
+fn is_bound_single_char_noun_head(ch: char) -> bool {
+    matches!(
+        ch,
+        '库' | '庫'
+            | '流'
+            | '力'
+            | '率'
+            | '度'
+            | '器'
+            | '池'
+            | '表'
+            | '端'
+            | '层'
+            | '層'
+            | '站'
+            | '卡'
+            | '法'
+    )
+}
+
+fn trim_generic_affixes<'a>(chars: &'a [char], skip_set: &HashSet<&str>) -> &'a [char] {
+    let mut slice = chars;
+    loop {
+        if slice.len() <= 4 {
+            break;
+        }
+        let mut changed = false;
+        if slice.len() >= 4 {
+            let third_is_bound = slice
+                .get(2)
+                .copied()
+                .is_some_and(is_bound_single_char_noun_head);
+            if !third_is_bound {
+                if let Some(prefix2) = slice.get(..2) {
+                    let p_str: String = prefix2.iter().copied().collect();
+                    if is_skip_or_meta_word(&p_str, skip_set) {
+                        if let Some(rest) = slice.get(2..) {
+                            slice = rest;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if slice.len() >= 4 {
+            if let Some(suffix2) = slice.get(slice.len().saturating_sub(2)..) {
+                let s_str: String = suffix2.iter().copied().collect();
+                if is_skip_or_meta_word(&s_str, skip_set) {
+                    if let Some(rest) = slice.get(..slice.len().saturating_sub(2)) {
+                        slice = rest;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    slice
+}
+
+fn is_bound_compound_at(chars: &[char], idx: usize) -> bool {
+    let Some(&ch) = chars.get(idx) else {
+        return false;
+    };
+    let prev = idx.checked_sub(1).and_then(|p| chars.get(p)).copied();
+    let next = chars.get(idx + 1).copied();
+    match ch {
+        '由' => matches!(prev, Some('自' | '路' | '理' | '事' | '原')),
+        '对' | '對' => matches!(
+            next,
+            Some(
+                '赌' | '賭'
+                    | '冲'
+                    | '沖'
+                    | '账'
+                    | '賬'
+                    | '齐'
+                    | '齊'
+                    | '称'
+                    | '稱'
+                    | '比'
+                    | '象'
+                    | '话'
+                    | '話'
+                    | '应'
+                    | '應'
+                    | '策'
+                    | '偶'
+                    | '接'
+                    | '标'
+                    | '標'
+            )
+        ),
+        '中' => matches!(
+            next,
+            Some(
+                '芯' | '国'
+                    | '國'
+                    | '金'
+                    | '信'
+                    | '证'
+                    | '證'
+                    | '央'
+                    | '枢'
+                    | '樞'
+                    | '台'
+                    | '断'
+                    | '斷'
+                    | '介'
+            )
+        ),
+        '向' => matches!(
+            prev,
+            Some('反' | '双' | '雙' | '定' | '正' | '前' | '后' | '後' | '方')
+        ),
+        _ => false,
+    }
+}
+
+fn is_long_run_particle_split(chars: &[char], idx: usize) -> bool {
+    let Some(&ch) = chars.get(idx) else {
+        return false;
+    };
+    if !CJK_LONG_RUN_PARTICLES.contains(&ch) || is_bound_compound_at(chars, idx) {
+        return false;
+    }
+    // Leading preposition (e.g. `在...`, `从...`), trailing locative (e.g. `...中`),
+    // or internal separator with >= 2 chars on BOTH sides.
+    idx == 0 || idx + 1 == chars.len() || (idx >= 2 && idx + 2 < chars.len())
+}
+
+fn push_valid_term(
+    chars: &[char],
+    skip_set: &HashSet<&str>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    if !(2..=6).contains(&chars.len()) {
+        return;
+    }
+    let term: String = chars.iter().copied().collect();
+    if !is_skip_or_meta_word(&term, skip_set) && seen.insert(term.clone()) {
+        out.push(term);
+    }
+}
+
+fn emit_clean_clause(
+    clause_chars: &[char],
+    skip_set: &HashSet<&str>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let raw_len = clause_chars.len();
+    if raw_len < 2 {
+        return;
+    }
+    if (2..=6).contains(&raw_len) {
+        if raw_len >= 5 {
+            if let Some(suffix2) = clause_chars.get(raw_len - 2..) {
+                let s_str: String = suffix2.iter().copied().collect();
+                if is_skip_or_meta_word(&s_str, skip_set) {
+                    if let Some(stem) = clause_chars.get(..raw_len - 2) {
+                        push_valid_term(stem, skip_set, out, seen);
+                    }
+                }
+            }
+        }
+        push_valid_term(clause_chars, skip_set, out, seen);
+        return;
+    }
+
+    let trimmed = trim_generic_affixes(clause_chars, skip_set);
+    let len = trimmed.len();
+    if (2..=6).contains(&len) {
+        push_valid_term(trimmed, skip_set, out, seen);
+        return;
+    }
+    if len < 2 {
+        return;
+    }
+
+    // For long (> 6 char) runs, split on non-bound positional particles (`在`, `对`, `中`, `从`, `向`, `由`).
+    if (0..trimmed.len()).any(|idx| is_long_run_particle_split(trimmed, idx)) {
+        let mut start = 0usize;
+        for idx in 0..trimmed.len() {
+            if is_long_run_particle_split(trimmed, idx) {
+                if let Some(sub) = trimmed.get(start..idx) {
+                    emit_long_subpiece(sub, skip_set, out, seen);
+                }
+                start = idx + 1;
+            }
+        }
+        if let Some(sub) = trimmed.get(start..) {
+            emit_long_subpiece(sub, skip_set, out, seen);
+        }
+        return;
+    }
+
+    emit_long_subpiece(trimmed, skip_set, out, seen);
+}
+
+fn emit_long_subpiece(
+    sub_chars: &[char],
+    skip_set: &HashSet<&str>,
+    out: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let trimmed = trim_generic_affixes(sub_chars, skip_set);
+    let len = trimmed.len();
+    if (2..=6).contains(&len) {
+        let term: String = trimmed.iter().copied().collect();
+        if !is_skip_or_meta_word(&term, skip_set) && seen.insert(term.clone()) {
+            out.push(term);
+        }
+        return;
+    }
+
+    // Clean 8-character Chinese technical/financial compound (ABCD + EFGH), e.g. `机构研报四色审计`.
+    if len == 8 {
+        if let (Some(left), Some(right)) = (trimmed.get(..4), trimmed.get(4..)) {
+            for half in [left, right] {
+                let term: String = half.iter().copied().collect();
+                if !is_skip_or_meta_word(&term, skip_set) && seen.insert(term.clone()) {
+                    out.push(term);
+                }
+            }
+        }
+        return;
+    }
+
+    // Check if an internal 2-char generic word separates two 2..=6 char domain terms.
+    if (7..=14).contains(&len) {
+        for pos in 2..=len.saturating_sub(4) {
+            if let Some(mid) = trimmed.get(pos..pos + 2) {
+                let mid_str: String = mid.iter().copied().collect();
+                if is_skip_or_meta_word(&mid_str, skip_set) {
+                    if let (Some(left), Some(right)) = (trimmed.get(..pos), trimmed.get(pos + 2..))
+                    {
+                        let l_trim = trim_generic_affixes(left, skip_set);
+                        let r_trim = trim_generic_affixes(right, skip_set);
+                        if (2..=6).contains(&l_trim.len()) {
+                            let lt: String = l_trim.iter().copied().collect();
+                            if !is_skip_or_meta_word(&lt, skip_set) && seen.insert(lt.clone()) {
+                                out.push(lt);
+                            }
+                        }
+                        if (2..=6).contains(&r_trim.len()) {
+                            let rt: String = r_trim.iter().copied().collect();
+                            if !is_skip_or_meta_word(&rt, skip_set) && seen.insert(rt.clone()) {
+                                out.push(rt);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Extract clean natural `2..=6` CJK semantic terms from a title or heading by splitting on
+/// punctuation and Chinese structural particles/conjunctions without fixed 5-char truncation.
+pub(crate) fn extract_natural_vocab_terms(text: &str) -> Vec<String> {
+    let skip_set: HashSet<&str> = COMMON_SKIP_WORDS.iter().copied().collect();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut run: Vec<char> = Vec::new();
+
+    let flush_run =
+        |run_buf: &mut Vec<char>, out_vec: &mut Vec<String>, seen_set: &mut HashSet<String>| {
+            if run_buf.len() >= 2 {
+                // If the entire short run (2..=4 chars) contains no strong particle, emit directly.
+                let mut start = 0usize;
+                for (idx, ch) in run_buf.iter().enumerate() {
+                    if CJK_STRONG_SPLIT_PARTICLES.contains(ch) {
+                        if let Some(clause) = run_buf.get(start..idx) {
+                            emit_clean_clause(clause, &skip_set, out_vec, seen_set);
+                        }
+                        start = idx + 1;
+                    }
+                }
+                if let Some(clause) = run_buf.get(start..) {
+                    emit_clean_clause(clause, &skip_set, out_vec, seen_set);
+                }
+            }
+            run_buf.clear();
+        };
+
+    for ch in text.chars() {
+        if is_cjk_ideograph(ch) {
+            run.push(ch);
+        } else {
+            flush_run(&mut run, &mut out, &mut seen);
+        }
+    }
+    flush_run(&mut run, &mut out, &mut seen);
+    out
+}
+
+fn collect_terms_from_json_field(field_val: &Value, sink: &mut Vec<String>) {
+    match field_val {
+        Value::String(s) => {
+            sink.extend(extract_natural_vocab_terms(s));
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_terms_from_json_field(item, sink);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Refresh the optional local CJK homophone vocabulary file from configured source names
+/// and stratified batches of indexed document `title` and `headings` fields (up to 4,000 terms).
+pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
+    let Some(ref vocab_path) = cfg.vocab_file else {
+        return;
+    };
+    if cfg.sources.is_empty() {
+        return;
+    }
+
+    // Bucket 0 holds configured source name terms; buckets 1..=N hold per-source stratified terms.
+    let mut buckets: Vec<Vec<String>> = vec![Vec::new(); cfg.sources.len() + 1];
+    let mut bucket_seen: Vec<HashSet<String>> = vec![HashSet::new(); cfg.sources.len() + 1];
+    let mut key_to_bucket: HashMap<&str, usize> = HashMap::with_capacity(cfg.sources.len());
+
+    for (idx, src) in cfg.sources.iter().enumerate() {
+        key_to_bucket.insert(src.key.as_str(), idx + 1);
+        for term in extract_natural_vocab_terms(&src.name) {
+            if let (Some(b), Some(bs)) = (buckets.get_mut(0), bucket_seen.get_mut(0)) {
+                if bs.insert(term.clone()) {
+                    b.push(term);
+                }
+            }
+        }
+    }
+
+    let mut any_http_ok = false;
+    for chunk in cfg.sources.chunks(VOCAB_STRATUM_SOURCES) {
+        let patterns: Vec<String> = chunk.iter().map(|s| format!("{}-*", s.prefix)).collect();
+        if patterns.is_empty() {
+            continue;
+        }
+        let path = format!(
+            "/{}/_search?strict_unknown_fields=false&ignore_unavailable=true",
+            patterns.join(",")
+        );
+        let body = json!({
+            "size": VOCAB_STRATUM_FETCH_SIZE,
+            "_source": ["title", "headings"],
+            "query": { "match_all": {} }
+        });
+        let Ok(resp) = client.post_search_json(&path, &body, Duration::from_secs(10)) else {
+            continue;
+        };
+        any_http_ok = true;
+        let fallback_bucket = chunk
+            .first()
+            .and_then(|s| key_to_bucket.get(s.key.as_str()).copied())
+            .unwrap_or(0);
+
+        if let Some(hits) = resp.pointer("/hits/hits").and_then(Value::as_array) {
+            let mut doc_terms = Vec::new();
+            for h in hits {
+                let bucket_idx = h
+                    .get("_index")
+                    .and_then(Value::as_str)
+                    .and_then(|idx_name| cfg.match_index_owner(idx_name))
+                    .and_then(|owner| key_to_bucket.get(owner.key.as_str()).copied())
+                    .unwrap_or(fallback_bucket);
+
+                doc_terms.clear();
+                if let Some(title_val) = h.pointer("/_source/title") {
+                    collect_terms_from_json_field(title_val, &mut doc_terms);
+                }
+                if let Some(headings_val) = h.pointer("/_source/headings") {
+                    collect_terms_from_json_field(headings_val, &mut doc_terms);
+                }
+
+                if let (Some(b), Some(bs)) =
+                    (buckets.get_mut(bucket_idx), bucket_seen.get_mut(bucket_idx))
+                {
+                    for term in &doc_terms {
+                        if bs.insert(term.clone()) {
+                            b.push(term.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_http_ok {
+        return;
+    }
+
+    // Round-robin select across stratified source buckets so large corpora cannot starve smaller ones.
+    let mut selected_set: BTreeSet<String> = BTreeSet::new();
+    let max_bucket_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
+    'outer: for round in 0..max_bucket_len {
+        for bucket in &buckets {
+            if let Some(term) = bucket.get(round) {
+                selected_set.insert(term.clone());
+                if selected_set.len() >= MAX_VOCAB_TERMS {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    if selected_set.is_empty() {
         return;
     }
     if let Some(parent) = vocab_path.parent() {
         drop(fs::create_dir_all(parent));
     }
-    let list: Vec<String> = terms.into_iter().take(2000).collect();
+    let list: Vec<String> = selected_set.into_iter().take(MAX_VOCAB_TERMS).collect();
     if let Ok(encoded) = serde_json::to_string_pretty(&list) {
         let file_name = vocab_path
             .file_name()
@@ -472,7 +2008,14 @@ pub(crate) fn refresh_vocab_cache(cfg: &KbConfig, client: &ReadOnlyHttpClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_loopback::drain_http_request;
     use std::ffi::OsStr;
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
     fn sample_sync_cfg() -> KbConfig {
         KbConfig::parse_toml(
@@ -534,7 +2077,7 @@ plan = "code-and-docs"
 "#,
             Path::new("sync_test.toml"),
         )
-        .unwrap()
+        .expect("parse sample sync config")
     }
 
     fn cmd_args_vec(cmd: &Command) -> Vec<String> {
@@ -571,7 +2114,12 @@ plan = "code-and-docs"
         let cfg = sample_sync_cfg();
         let bin = Path::new("/usr/local/bin/xerj");
         let dir = Path::new("/tmp");
-        let by_key = |k: &str| cfg.sources.iter().find(|s| s.key == k).unwrap();
+        let by_key = |k: &str| {
+            cfg.sources
+                .iter()
+                .find(|s| s.key == k)
+                .expect("find configured source")
+        };
 
         // Positive cases: code-bearing sources MUST receive `--code-analyzer code`.
         for key in [
@@ -673,9 +2221,9 @@ group = "code"
             ),
             Path::new("sync_missing.toml"),
         )
-        .unwrap();
+        .expect("parse missing-dir config");
         let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
-        let broken_src = cfg.sources.first().unwrap();
+        let broken_src = cfg.sources.first().expect("first source");
         let res = sync_source(&cfg, &client, broken_src, false, true);
         assert_eq!(res.get("ok").and_then(Value::as_bool), Some(false));
         let err = res.get("error").and_then(Value::as_str).unwrap_or("");
@@ -683,5 +2231,538 @@ group = "code"
             err.contains("Directory does not exist"),
             "expected directory guard error before remove, got: {err}"
         );
+    }
+
+    #[test]
+    fn collect_effective_sync_excludes_auto_carves_nested_children_and_blocks_flag_injection() {
+        let base = env::temp_dir().join(format!("kbwall_carve_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let parent_dir = base.join("ai_kb");
+        let child_vault = parent_dir.join("docs/vuln-patterns");
+        let bad_dash_child = parent_dir.join("-evil-flag");
+        let sibling_dir = base.join("ai_kb_extra");
+        fs::create_dir_all(&child_vault).expect("create child vault");
+        fs::create_dir_all(&bad_dash_child).expect("create dash child");
+        fs::create_dir_all(&sibling_dir).expect("create sibling dir");
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "ai_kb"
+name = "AI 知识库"
+path = "{}"
+prefix = "aikb"
+group = "general"
+
+[[sources]]
+key = "vuln_patterns"
+name = "漏洞模式库"
+path = "{}"
+prefix = "vpat"
+group = "security"
+default_included = false
+
+[[sources]]
+key = "dash_child"
+name = "Dash Child"
+path = "{}"
+prefix = "dash"
+group = "security"
+default_included = false
+
+[[sources]]
+key = "sibling"
+name = "Sibling"
+path = "{}"
+prefix = "sib"
+group = "general"
+"#,
+                esc(&parent_dir),
+                esc(&child_vault),
+                esc(&bad_dash_child),
+                esc(&sibling_dir),
+            ),
+            Path::new("carve_test.toml"),
+        )
+        .expect("parse carve config");
+
+        let parent_src = cfg
+            .sources
+            .iter()
+            .find(|s| s.key == "ai_kb")
+            .expect("parent source");
+        let child_src = cfg
+            .sources
+            .iter()
+            .find(|s| s.key == "vuln_patterns")
+            .expect("child source");
+
+        let eff = collect_effective_sync_excludes(&cfg, parent_src);
+        assert!(
+            eff.contains(&"docs/vuln-patterns/**".to_string()),
+            "parent sync excludes must auto-carve nested child vault, got: {eff:?}"
+        );
+        assert!(
+            !eff.iter().any(|p| p.starts_with('-')),
+            "synthesized excludes must reject leading '-' flag injection, got: {eff:?}"
+        );
+        assert!(
+            !eff.iter().any(|p| p.contains("ai_kb_extra")),
+            "sibling prefix directory must not be carved, got: {eff:?}"
+        );
+
+        // Crucial negative control: auto-carved child exclusion applies ONLY to sync;
+        // search/read firewall (`is_hit_path_blocked`) MUST still allow child source hits!
+        assert!(
+            !cfg.is_hit_path_blocked(Some(child_src), "sqli.md"),
+            "child source hit must NOT be shadowed by sync auto-carving"
+        );
+        assert!(
+            cfg.is_hit_path_blocked(Some(child_src), ".env"),
+            "built-in secret exclusion must still block secrets inside child source"
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_sources_fast_skips_unchanged_fails_closed_on_missing_index_and_detects_edits() {
+        let base = env::temp_dir().join(format!("kbwall_fastskip_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        let git_repo = base.join("repo_a");
+        let doc_dir = base.join("docs_b");
+        fs::create_dir_all(git_repo.join(".git/refs/heads")).expect("create fake .git");
+        fs::write(git_repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(
+            git_repo.join(".git/refs/heads/main"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("write main ref");
+        fs::write(git_repo.join(".git/index"), b"fake-index-v1").expect("write index");
+        fs::write(git_repo.join("lib.rs"), "pub fn hello() {}\n").expect("write lib.rs");
+
+        fs::create_dir_all(&doc_dir).expect("create doc_dir");
+        fs::write(doc_dir.join("guide.md"), "# Guide v1\n").expect("write guide.md");
+
+        let count_file = base.join("invocations.log");
+        let fake_xerj = base.join("fake-xerj.sh");
+        fs::write(
+            &fake_xerj,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\necho \"xerj-done ok=true reason=indexed\"\n",
+                count_file.display()
+            ),
+        )
+        .expect("write fake xerj");
+        let mut perms = fs::metadata(&fake_xerj)
+            .expect("stat fake xerj")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_xerj, perms).expect("chmod fake xerj");
+
+        // Spin up local mock XERJ engine tracking health checks and dynamic `/_cat/indices` state.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock engine");
+        let port = listener.local_addr().expect("local addr").port();
+        let cat_mode = Arc::new(AtomicUsize::new(0));
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let cat_mode_srv = Arc::clone(&cat_mode);
+        let health_hits_srv = Arc::clone(&health_hits);
+
+        let srv = thread::spawn(move || {
+            for stream_res in listener.incoming() {
+                let Ok(mut sock) = stream_res else {
+                    break;
+                };
+                let req_bytes = drain_http_request(&mut sock);
+                if req_bytes.is_empty() {
+                    continue;
+                }
+                let req_line = String::from_utf8_lossy(&req_bytes);
+                let first_line = req_line.lines().next().unwrap_or("");
+                if first_line.contains("/_stop") {
+                    break;
+                }
+                let body = if first_line.contains("/_cat/indices") {
+                    match cat_mode_srv.load(Ordering::SeqCst) {
+                        // Mode 0: both indices exist on node
+                        0 => {
+                            r#"[{"index":"repoa-docs","docs.count":"10"},{"index":"docsb-docs","docs.count":"5"}]"#
+                        }
+                        // Mode 1: docsb-docs was deleted from node -> must NOT fast-skip docs_b!
+                        _ => r#"[{"index":"repoa-docs","docs.count":"10"}]"#,
+                    }
+                } else {
+                    health_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"{"cluster_name":"xerj-mock","status":"green"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(sock.write_all(resp.as_bytes()));
+                drop(sock.flush());
+                drop(sock.shutdown(Shutdown::Write));
+            }
+        });
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+xerj_bin = "{}"
+
+[[sources]]
+key = "repo_a"
+name = "Repo A"
+path = "{}"
+prefix = "repoa"
+group = "code"
+
+[[sources]]
+key = "docs_b"
+name = "Docs B"
+path = "{}"
+prefix = "docsb"
+group = "general"
+"#,
+                esc(&fake_xerj),
+                esc(&git_repo),
+                esc(&doc_dir),
+            ),
+            Path::new("fastskip_test.toml"),
+        )
+        .expect("parse fastskip config");
+
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        let selected: Vec<&SourceConfig> = cfg.sources.iter().collect();
+        let cache_path = base.join("cache/sync_fingerprints.json");
+        let default_opts = SyncOptions::default();
+
+        // Run 1 (cold cache): spawns fake-xerj twice in parallel, performs ONLY 1 health check, preserves deterministic order.
+        let r1 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        assert_eq!(r1.len(), 2);
+        assert_eq!(
+            r1.first()
+                .and_then(|v| v.get("target"))
+                .and_then(Value::as_str),
+            Some("repo_a")
+        );
+        assert_eq!(
+            r1.get(1)
+                .and_then(|v| v.get("target"))
+                .and_then(Value::as_str),
+            Some("docs_b")
+        );
+        assert!(r1
+            .iter()
+            .all(|v| v.get("ok").and_then(Value::as_bool) == Some(true)));
+        assert_eq!(
+            health_hits.load(Ordering::SeqCst),
+            1,
+            "batch sync must check health ONCE"
+        );
+        let invocations_1 = fs::read_to_string(&count_file).expect("read invocations 1");
+        assert_eq!(invocations_1.lines().count(), 2);
+
+        // Run 2 (unchanged + indices exist): ZERO subprocesses spawned, both return `unchanged_fast_skip`.
+        let r2 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        assert_eq!(r2.len(), 2);
+        for item in &r2 {
+            assert_eq!(item.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(item.get("skipped").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                item.get("reason").and_then(Value::as_str),
+                Some("unchanged_fast_skip")
+            );
+        }
+        let invocations_2 = fs::read_to_string(&count_file).expect("read invocations 2");
+        assert_eq!(
+            invocations_2.lines().count(),
+            2,
+            "fast-skip must spawn zero child processes"
+        );
+
+        // Run 3 (fail-closed negative control: `docsb-docs` deleted from `:9200` `/_cat/indices`):
+        // `repo_a` still fast-skips, while `docs_b` MUST NOT fast-skip and re-runs `xerj autoindex`!
+        cat_mode.store(1, Ordering::SeqCst);
+        let r3 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        assert_eq!(
+            r3.first()
+                .and_then(|v| v.get("skipped"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_ne!(
+            r3.get(1)
+                .and_then(|v| v.get("skipped"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "deleted index on node must defeat fast-skip (fail-closed)"
+        );
+        let invocations_3 = fs::read_to_string(&count_file).expect("read invocations 3");
+        assert_eq!(invocations_3.lines().count(), 3);
+
+        // Run 4 (restore `/_cat/indices`, mutate working tree file `lib.rs` in `repo_a`):
+        // `repo_a` fingerprint changes and re-syncs; `docs_b` fast-skips!
+        cat_mode.store(0, Ordering::SeqCst);
+        fs::write(
+            git_repo.join("lib.rs"),
+            "pub fn hello() { println!(\"v2\"); }\n",
+        )
+        .expect("modify lib.rs");
+        let r4 = sync_sources_with_cache(&cfg, &client, &selected, &default_opts, &cache_path);
+        assert_ne!(
+            r4.first()
+                .and_then(|v| v.get("skipped"))
+                .and_then(Value::as_bool),
+            Some(true),
+            "edited working-tree file in Git repo must invalidate fingerprint"
+        );
+        assert_eq!(
+            r4.get(1)
+                .and_then(|v| v.get("skipped"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let invocations_4 = fs::read_to_string(&count_file).expect("read invocations 4");
+        assert_eq!(invocations_4.lines().count(), 4);
+
+        drop(client.get_json("/_stop", Duration::from_millis(200)));
+        drop(srv.join());
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn natural_vocab_extractor_and_stratified_refresh_avoid_fragment_truncation() {
+        let t1 = extract_natural_vocab_terms("财报真值与机构研报四色审计");
+        assert!(
+            t1.contains(&"财报真值".to_string()),
+            "expected '财报真值' in {t1:?}"
+        );
+        assert!(
+            t1.contains(&"四色审计".to_string()),
+            "expected '四色审计' in {t1:?}"
+        );
+        assert!(
+            t1.contains(&"机构研报".to_string()),
+            "expected '机构研报' in {t1:?}"
+        );
+
+        let t2 = extract_natural_vocab_terms("说服力与方案工作流资料");
+        assert!(
+            t2.contains(&"说服力".to_string()),
+            "expected '说服力' in {t2:?}"
+        );
+        assert!(
+            t2.contains(&"工作流".to_string()),
+            "expected '工作流' in {t2:?}"
+        );
+        assert!(
+            !t2.iter()
+                .any(|w| w == "说服力与方" || w == "案工作流资" || w == "方案" || w == "资料"),
+            "must never emit 5-char truncated fragments or common skip words, got: {t2:?}"
+        );
+
+        // Proper nouns containing positional chars (`中`, `对`, `由`, `向`) must stay intact,
+        // while long prepositional clauses (`在企业微信中发送通知`) split cleanly.
+        let t3 = extract_natural_vocab_terms("中芯国际与自由现金流及对赌协议分析");
+        assert!(t3.contains(&"中芯国际".to_string()), "got: {t3:?}");
+        assert!(t3.contains(&"自由现金流".to_string()), "got: {t3:?}");
+        assert!(t3.contains(&"对赌协议".to_string()), "got: {t3:?}");
+
+        let t4 = extract_natural_vocab_terms("在企业微信中配置反向代理报告");
+        assert!(t4.contains(&"企业微信".to_string()), "got: {t4:?}");
+        assert!(t4.contains(&"反向代理".to_string()), "got: {t4:?}");
+
+        // End-to-end `refresh_vocab_cache` test over mock loopback server with `title` + `headings`.
+        let base = env::temp_dir().join(format!("kbwall_vocab_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("create vocab temp dir");
+        let vocab_file = base.join("kb_vocab.json");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind vocab mock");
+        let port = listener.local_addr().expect("local addr").port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept vocab search");
+            let req = String::from_utf8_lossy(&drain_http_request(&mut sock)).to_string();
+            assert!(
+                req.contains("\"headings\""),
+                "vocab search must request headings in _source: {req}"
+            );
+            let body = r#"{"hits":{"hits":[
+                {"_index":"fin-docs","_source":{"title":"财报真值与机构研报四色审计","headings":["商誉减值测试","自由现金流与折现模型"]}},
+                {"_index":"aikb-docs","_source":{"title":"说服力与方案工作流资料","headings":"只读检索守卫与知识库防火墙"}}
+            ]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).expect("write vocab resp");
+            sock.flush().expect("flush vocab resp");
+            drop(sock.shutdown(Shutdown::Write));
+        });
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:{port}"
+
+[query]
+vocab_file = "{}"
+
+[[sources]]
+key = "fin"
+name = "港美股投研库"
+path = "{}"
+prefix = "fin"
+group = "finance"
+
+[[sources]]
+key = "aikb"
+name = "AI 知识库"
+path = "{}"
+prefix = "aikb"
+group = "general"
+"#,
+                esc(&vocab_file),
+                esc(&base),
+                esc(&base),
+            ),
+            Path::new("vocab_refresh.toml"),
+        )
+        .expect("parse vocab refresh config");
+
+        let client = ReadOnlyHttpClient::new(cfg.endpoint.clone());
+        refresh_vocab_cache(&cfg, &client);
+        srv.join().expect("join vocab mock");
+
+        let saved: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&vocab_file).expect("read written vocab"))
+                .expect("parse written vocab JSON");
+        for expected in [
+            "财报真值",
+            "四色审计",
+            "机构研报",
+            "说服力",
+            "工作流",
+            "商誉减值",
+            "自由现金流",
+            "只读检索守卫",
+            "知识库防火墙",
+        ] {
+            if expected.chars().count() <= 6 {
+                assert!(
+                    saved.contains(&expected.to_string()),
+                    "saved vocab missing '{expected}': {saved:?}"
+                );
+            }
+        }
+        assert!(
+            !saved.iter().any(|w| w == "说服力与方"),
+            "saved vocab must not contain truncated 5-char fragments: {saved:?}"
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn git_worktree_fingerprint_and_non_git_budget_overflow_fallback() {
+        let base = env::temp_dir().join(format!("kbwall_wt_fp_{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+
+        // 1. Simulate a Git worktree `.git` file pointing to `common_git/worktrees/wt1`.
+        let common_git = base.join("common_git");
+        let wt_git = common_git.join("worktrees/wt1");
+        let wt_root = base.join("worktree_checkout");
+        fs::create_dir_all(common_git.join("refs/heads")).expect("create common refs");
+        fs::create_dir_all(&wt_git).expect("create wt gitdir");
+        fs::create_dir_all(&wt_root).expect("create wt root");
+
+        fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .expect("write .git file");
+        fs::write(wt_git.join("commondir"), "../..\n").expect("write commondir");
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat\n").expect("write wt HEAD");
+        fs::write(
+            common_git.join("refs/heads/feat"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .expect("write common ref v1");
+        fs::write(wt_root.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
+        let cfg = KbConfig::parse_toml(
+            &format!(
+                r#"
+[engine]
+url = "http://127.0.0.1:9200"
+
+[[sources]]
+key = "wt"
+name = "Worktree Source"
+path = "{}"
+prefix = "wt"
+group = "code"
+"#,
+                esc(&wt_root),
+            ),
+            Path::new("wt_test.toml"),
+        )
+        .expect("parse wt config");
+
+        let src = cfg.sources.first().expect("wt source");
+        let canon = fs::canonicalize(&wt_root).expect("canon wt");
+        let eff = collect_effective_sync_excludes(&cfg, src);
+        let fp1 =
+            compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff).expect("fp1");
+        let fp1_repeat =
+            compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff).expect("fp1b");
+        assert_eq!(fp1, fp1_repeat, "fingerprint must be deterministic");
+
+        // Advance commit in `commondir` ref without touching working tree files -> fingerprint MUST change!
+        fs::write(
+            common_git.join("refs/heads/feat"),
+            "2222222222222222222222222222222222222222\n",
+        )
+        .expect("write common ref v2");
+        let fp2 =
+            compute_source_fingerprint("http://127.0.0.1:9200", src, &canon, &eff).expect("fp2");
+        assert_ne!(
+            fp1, fp2,
+            "advancing branch ref in worktree commondir must change fingerprint"
+        );
+
+        // 2. Non-Git directory exceeding `max_files` when `abort_on_exceed = true` returns `None` (fail-closed fallback).
+        let big_dir = base.join("non_git_big");
+        fs::create_dir_all(&big_dir).expect("create big_dir");
+        for idx in 0..5 {
+            fs::write(big_dir.join(format!("doc_{idx}.md")), "hello").expect("write doc");
+        }
+        let matcher = WalkExcludeMatcher::new(&[]);
+        assert!(
+            walk_tree_stats(&big_dir, &matcher, false, 3, true).is_none(),
+            "non-Git walk exceeding budget must return None to fall back to xerj autoindex"
+        );
+        assert_eq!(
+            walk_tree_stats(&big_dir, &matcher, false, 3, false).map(|s| s.file_count),
+            Some(3),
+            "bounded Git walk must cap deterministically at max_files"
+        );
+
+        drop(fs::remove_dir_all(&base));
     }
 }
