@@ -2,7 +2,7 @@
 
 *For AI agents and developers connecting `kbwall` to an MCP client.*
 
-`kbwall` is an air-gapped, strictly read-only `~1 MB` Rust MCP firewall (`#![forbid(unsafe_code)]`, zero Tokio, zero TLS) for local [`xerj`](https://github.com/xerj-org/xerj) and Elasticsearch-compatible knowledge bases. It exposes only 3 read-only tools (`kb_search`, `kb_status`, optional `kb_read`) with `readOnlyHint: true`, `destructiveHint: false`, and `openWorldHint: false`, and emits canonical `xerj://` byte-span URIs verified offline by [`claimcite`](https://github.com/wasabihu/claimcite).
+`kbwall` is an air-gapped, strictly read-only `~1.5 MB` Rust MCP firewall (`#![forbid(unsafe_code)]`, zero Tokio, zero TLS) for local [`xerj`](https://github.com/xerj-org/xerj) and Elasticsearch-compatible knowledge bases. It exposes only 4 read-only tools (`kb_search`, `kb_def`, `kb_status`, optional `kb_read`) with `readOnlyHint: true`, `destructiveHint: false`, and `openWorldHint: false`, hot-reloads `kb.toml` fail-closed, and emits canonical `xerj://` byte-span URIs verified offline by [`claimcite`](https://github.com/wasabihu/claimcite).
 
 ## 1. Install Binary (macOS / Linux)
 
@@ -48,6 +48,7 @@ codex mcp add kbwall -- kbwall mcp
 
 ## Tools Exposed (Compile-Time Read-Only)
 
-- `kb_search`: Search configured local KBs (`docs` / `code` / `all`, `bm25` / `hybrid`, domain `group` / `target`) and return paths, line/page locators, snippets, and `xerj://` evidence handles.
+- `kb_search`: Search configured local KBs (`query` or batch `queries` 1..=6 with RRF fusion, `docs` / `code` / `all`, `bm25` / `hybrid`, domain `group` / `target`, optional `context_lines` 0..=25 under `kb_read` confinement) and return paths, line/page locators, snippets, and `xerj://` evidence handles.
+- `kb_def`: Go-to-definition across indexed local codebases and opt-in reference SDKs (`symbol` or batch `symbols` 1..=8, optional `kind` / `lang` / `group` / `target` filters) returning multi-line AST signatures, deduplicated `file:start_line-end_line` locations, and `xerj://` evidence handles.
 - `kb_status`: Inspect local search engine health, configured sources, and indexed passage counts.
-- `kb_read`: Read a bounded line slice from files inside configured KB roots (rejects symlinks, outside paths, and secret filenames like `.env` / `*.key` / `*.pem`).
+- `kb_read`: Stream a bounded line slice from files inside configured KB roots (live canonicalization + `O_NOFOLLOW | O_NONBLOCK`; rejects symlinks, outside paths, binary files, and secret filenames like `.env` / `*.key` / `*.pem`).

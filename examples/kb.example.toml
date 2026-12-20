@@ -57,10 +57,13 @@ default_included = true
 
 # Codebases (group = "code" automatically passes `--code-analyzer code` to `xerj autoindex`;
 # set `code_analyzer = "code"` or `"standard"` on any source to override explicitly).
+# Use `sync_exclude` for parent-only sync exclusions that should NOT block hits in nested child sources
+# (configured child sources nested under a parent are also auto-carved from parent sync automatically).
 # [[sources]]
 # key = "my_repo"
 # name = "Main Repository"
 # path = "~/Documents/my-repo"
 # prefix = "kb-myrepo"
 # group = "code"
+# sync_exclude = ["generated/**"]
 # default_included = true

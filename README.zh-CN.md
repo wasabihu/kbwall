@@ -9,7 +9,7 @@
 
 [English](README.md) · **简体中文** · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [安全模型](SECURITY.md) · [技术博客](https://wasabihu.github.io/blog/)
 
-**面向 [`xerj`](https://github.com/xerj-org/xerj) 与 Elasticsearch 兼容本地知识库的架构级断网、纯只读 Rust MCP 防火墙 —— 约 1 MB 单二进制、零 Tokio、零 TLS、全语种开箱即用，内置全字库离线中文增强。**
+**面向 [`xerj`](https://github.com/xerj-org/xerj) 与 Elasticsearch 兼容本地知识库的架构级断网、纯只读 Rust MCP 防火墙 —— 约 1.5 MB 单二进制、零 Tokio、零 TLS、全语种开箱即用，内置全字库离线中文增强。**
 
 ---
 
@@ -23,10 +23,10 @@
 | :--- | :--- |
 | **架构级断网（Air-Gapped by Construction）** | **零 TLS 网络库依赖**，默认只允许回环地址（`127.0.0.1` / `localhost` / `::1`）明文 HTTP —— 从编译层面杜绝静默联网、遥测上报或自动提 PR。 |
 | **编译级只读 MCP** | 仅暴露 **4 个纯只读工具**（`kb_search`、`kb_def`、`kb_status`、可选 `kb_read`）；内部 HTTP 客户端只实现 `GET` 与 `POST .../_search`，无任何 `PUT`/`DELETE`/`/_bulk` 写入能力。 |
-| **不可弱化的密钥排除表** | 在 `kbwall sync` 与 `kb_read` 两端强制拦截 `.env`、`.env.*`、`*.key`、`*.pem`、`*secret*`、`*credential*`、`*token*.json`、SSH 私钥与 `*.sqlite*`，并对路径做规范化解析防软链逃逸。 |
-| **全语种通用 + 全字库离线中文增强** | 英文及各类 Unicode 外文原生走词元锚点 + 拼写容错；遇到中文或中英混排时自动激活内置 88 KB 离线字表（覆盖 **全部 20,992 个 BMP 汉字 `U+4E00..=U+9FFF`**），实现**繁简双向归一、词表同音拼音纠偏、法条/章节数字变体（`第3条` ↔ `第三条`）**，macOS / Linux / Windows 三端完全一致。 |
-| **多知识库分层降噪** | 用一份 `kb.toml` 统一管理几十个目录，支持领域 `group`、`docs / code / all` 作用域隔离，以及 `default_included = false`（如收件箱/聊天记录默认不干扰常规检索）。 |
-| **极速极轻** | 约 1.0 MB Release 单二进制（`#![forbid(unsafe_code)]`、零 Tokio），实测 MCP 冷启动 `initialize` 约 **`3.7 ms`**。 |
+| **不可弱化的密钥隔离与源归属门禁** | 在 `kbwall sync`、`kb_search` / `kb_def`（含 Fail-Closed 索引源归属校验）与 `kb_read`（实时规范化 + `O_NOFOLLOW \| O_NONBLOCK` 流式读取）全链路强制拦截 `.env`、`.env.*`、`*.key`、`*.pem`、`*secret*`、`*credential*`、`*token*.json`、SSH 私钥与 `*.sqlite*`。 |
+| **全语种通用 + 全字库离线中文增强** | 英文及各类 Unicode 外文原生走词元锚点 + 拼写容错；遇到中文或中英混排时自动激活内置离线字表（覆盖 **全部 20,992 个 BMP 汉字 `U+4E00..=U+9FFF`**），实现**繁简双向归一、分层抽样同音拼音纠偏、法条/章节数字变体（`第3条` ↔ `第三条`）**，macOS / Linux / Windows 三端完全一致。 |
+| **多知识库分层降噪与嵌套自动挖除** | 用一份 `kb.toml` 统一管理几十个目录，支持领域 `group`、`docs / code / all` 作用域隔离、`default_included = false` 按需开关，以及 `sync_exclude` 与父子目录自动挖除（子源不重复写入父索引、同时不遮蔽子源命中）。 |
+| **高性能单二进制与免重启热重载** | 约 1.5 MB Release 单二进制（`#![forbid(unsafe_code)]`、零 Tokio），内置回环 HTTP/1.1 Keep-Alive 连接池、100% FTS 可投影查询编译、并行脏指纹快跳 `kbwall sync`，以及常驻 `kbwall mcp` 的 Fail-Closed 配置/词表热重载。 |
 
 ---
 
@@ -39,7 +39,7 @@
 curl -fsSL https://xerj.org/get | sh
 xerj --insecure --detach
 
-# 方式 A（推荐）：一键安装 ~1 MB 预编译单二进制（macOS / Linux，自动校验 SHA-256，无需安装 Rust）
+# 方式 A（推荐）：一键安装 ~1.5 MB 预编译单二进制（macOS / Linux，自动校验 SHA-256，无需安装 Rust）
 curl -fsSL https://raw.githubusercontent.com/wasabihu/kbwall/main/install.sh | sh
 # （Windows 用户可直接到 GitHub Releases 下载 kbwall-x86_64-pc-windows-msvc.zip）
 
@@ -71,10 +71,28 @@ codex mcp add kbwall -- ~/.local/bin/kbwall mcp
 
 ## 暴露的 4 个纯只读 MCP 工具
 
-1. **`kb_search`**：跨配置知识库检索，支持 `query`、`scope`（`docs` / `code` / `all`）、`group`、`target`、`limit`（`1..=15`）与 `mode`（`bm25` / `hybrid`，所有过滤条件均下推至 `hybrid` 各子分支，无向量时自动回退 BM25），返回精确路径、起止行号、PDF 页码（如 `p.211/257`）、标准 `xerj://` 证据句柄（`cite`）与摘录。
-2. **`kb_def`**：跨本地代码仓与按需隔离参考源（如 `group = "deps"`，`default_included = false`）精确查询 AST 符号定义与多行签名，支持 `symbol`（如 `build_autoindex_cmd`、`Sift::furnish`）、`kind`、`lang` 过滤、同位置去重及 `xerj://` 证据句柄。
-3. **`kb_status`**：查看本机引擎在线状态、总索引片段数、领域分组及各分库路径。
-4. **`kb_read`**（可通过 `security.allow_passage_read = false` 关闭）：按白名单只读查看命中文件的上下文片段（默认单次最多 80 行），强制拦截目录外路径、符号链接逃逸、二进制文件与敏感密钥文件。
+1. **`kb_search`**：跨配置知识库检索，支持单条 `query` 或批量 `queries`（`1..=6` 条并行执行并经 RRF 融合去重）、`scope`（`docs` / `code` / `all`）、`group`、`target`、`limit`（`1..=15`）、`mode`（`bm25` / `hybrid`，按索引能力自动路由、过滤下推并无向量回退 BM25），以及可选 `context_lines`（`0..=25`，在 `kb_read` 同款安全围栏内原位附带带行号上下文）。返回精确路径、起止行号、PDF 页码（如 `p.211/257`）、标准 `xerj://` 证据句柄（`cite`）与摘录。
+2. **`kb_def`**：跨本地代码仓与按需隔离参考源（如 `group = "deps"`，`default_included = false`）精确查询 AST 符号定义与多行签名，支持单条 `symbol` 或批量 `symbols`（`1..=8` 条并行解析）、`kind`、`lang` 过滤、缓存符号位图直达路由、同位置去重及 `xerj://` 证据句柄。
+3. **`kb_status`**：查看本机引擎在线状态、总索引片段数、领域分组及各分库路径（MCP 模式下内置 3 秒内存状态快照缓存）。
+4. **`kb_read`**（可通过 `security.allow_passage_read = false` 关闭，关闭后亦会同步禁用 `kb_search` 的 `context_lines`）：以 `8 KiB` 流式缓冲按白名单只读查看命中文件的上下文片段（默认单次最多 80 行、输出上限 `128 KiB`），通过实时路径规范化与 `O_NOFOLLOW | O_NONBLOCK` 强制拦截目录外路径、符号链接逃逸、二进制文件与敏感密钥文件。
+
+> 常驻运行的 `kbwall mcp` 进程会自动监测 `kb.toml` 与 `vocab_file` 变更并热重载（写入防半写抖动；收紧安全策略时 0 ms 立即生效；遇到非法配置时 Fail-Closed 保留上一版合法配置）。
+
+---
+
+## 常用 CLI 命令
+
+```bash
+kbwall check                                # 校验 kb.toml、回环策略、目录存在性与父子 exclude 遮蔽告警
+kbwall status [--json]                      # 查看引擎在线状态与各分库文档数
+kbwall search "关键词" [--query "次查询"...] [--scope docs|code|all] [--group <g>] [--target <t>] [--mode bm25|hybrid] [--context-lines N] [--limit 8] [--json]
+kbwall def "符号名" [--symbol "符号2"...] [--kind fn|struct|...] [--lang rs|py|ts|...] [--group <g>] [--target <t>] [-k 5] [--json]
+kbwall read /path/to/doc.md --start-line 1 --end-line 40
+kbwall sync [--target <key>] [--group <g>] [--jobs 4] [--force] [--recreate] [--dry-run] [--json]
+kbwall mcp [--config /path/to/kb.toml]      # 启动纯只读 stdio MCP 服务（支持配置热重载）
+kbwall init [--force]                       # 生成示例 ~/.config/kbwall/kb.toml
+kbwall setup [--name kbwall] [--mcp-file <path>]
+```
 
 ---
 
@@ -100,7 +118,7 @@ xerj://<percent_encoded_index>/<percent_encoded_doc_id>#b=<byte_start>-<byte_end
 | **1b. 财报源** | **[`wasabihu/AKReport`](https://github.com/wasabihu/AKReport)** | 批量下载 A 股/港股历年年报 PDF，直接接入 `kbwall` 私有财报库。 |
 | **2. 检索引擎** | **[`xerj-org/xerj`](https://github.com/xerj-org/xerj)** | 单二进制 Rust 搜索引擎，承担全格式索引、BM25、HNSW/kNN 与混合检索。 |
 | **2b. 开源模型（HF）** | **[`wasabihu/xerj-bilingual-fin-law-384`](https://huggingface.co/wasabihu/xerj-bilingual-fin-law-384)**（MIT）<br>**[`wasabihu/VeriCorpus-Reranker-0.6B`](https://huggingface.co/wasabihu/VeriCorpus-Reranker-0.6B)**（Apache-2.0） | 中英双语金融/法律 384 维嵌入模型与 0.6B 交叉编码器精排模型。 |
-| **3. 只读防火墙** | **`wasabihu/kbwall`** *（本仓）* | ~1 MB 架构级断网只读 Rust MCP 防火墙，执行密钥隔离、混合过滤下推并输出 `xerj://` 证据句柄。 |
+| **3. 只读防火墙** | **`wasabihu/kbwall`** *（本仓）* | ~1.5 MB 架构级断网只读 Rust MCP 防火墙，执行密钥隔离、FTS 投影批量 RRF 检索并输出 `xerj://` 证据句柄。 |
 | **4. 验真与基准** | **[`wasabihu/claimcite`](https://github.com/wasabihu/claimcite)**<br>**[`wasabihu/vericorpus`](https://github.com/wasabihu/vericorpus)** | 零依赖 `xerj://` 字节跨度引文核查器 + 合规法条/财报/临床语料与中文检索基准。 |
 
 ---
