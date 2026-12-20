@@ -1541,8 +1541,12 @@ default_included = false
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .unwrap();
+        let expected_sift = Path::new("/tmp").join("src/sift.rs");
         assert!(t1.contains("furnish [function · rust]"), "got:\n{t1}");
-        assert!(t1.contains("path: /tmp/src/sift.rs:42-50"), "got:\n{t1}");
+        assert!(
+            t1.contains(&format!("path: {}:42-50", expected_sift.display())),
+            "got:\n{t1}"
+        );
         assert!(!t1.contains("secret_tokens"), "got:\n{t1}");
 
         // 2) Opt-in `group = "deps"` explicitly routes to `kb-deps-*`.

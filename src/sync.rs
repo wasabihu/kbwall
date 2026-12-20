@@ -541,6 +541,7 @@ fn metadata_ino(meta: &fs::Metadata) -> u64 {
     }
     #[cfg(not(unix))]
     {
+        let _ = meta;
         0
     }
 }
@@ -2576,7 +2577,9 @@ mod tests {
     use std::net::{Shutdown, TcpListener};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicUsize;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     fn sample_sync_cfg() -> KbConfig {

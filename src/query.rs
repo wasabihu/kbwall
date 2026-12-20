@@ -7547,8 +7547,12 @@ default_included = false
             hits: defs,
             zero_hits_reason: None,
         });
+        let expected_sift = Path::new("/tmp/core").join("src/sift.rs");
         assert!(formatted.contains("[Core Code] furnish [function · rust]"));
-        assert!(formatted.contains("path: /tmp/core/src/sift.rs:42-58"));
+        assert!(
+            formatted.contains(&format!("path: {}:42-58", expected_sift.display())),
+            "got:\n{formatted}"
+        );
         assert!(formatted.contains("     pub fn furnish(\n         width: usize,"));
         assert!(!formatted.contains("API_KEY"));
         assert!(!formatted.contains("payroll"));
@@ -7588,6 +7592,10 @@ default_included = false
             }
         });
 
+        let tmp_dir = std::env::temp_dir()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
         let cfg = KbConfig::parse_toml(
             &format!(
                 r#"
@@ -7596,7 +7604,7 @@ url = "http://127.0.0.1:{port}"
 [[sources]]
 key = "notes"
 name = "Notes"
-path = "/tmp"
+path = "{tmp_dir}"
 prefix = "kb-notes"
 group = "default"
 "#
@@ -7634,6 +7642,11 @@ group = "default"
         use std::net::TcpListener;
         use std::thread;
 
+        let tmp_dir = std::env::temp_dir()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\");
+
         // 1. Timeout on /_cat/indices -> surfaces error instead of false 0 docs
         let listener_slow = TcpListener::bind("127.0.0.1:0").expect("bind slow");
         let port_slow = listener_slow.local_addr().expect("addr").port();
@@ -7657,7 +7670,7 @@ group = "default"
         });
         let cfg_slow = KbConfig::parse_toml(
             &format!(
-                "[engine]\nurl = \"http://127.0.0.1:{port_slow}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+                "[engine]\nurl = \"http://127.0.0.1:{port_slow}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"{tmp_dir}\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
             ),
             Path::new("slow.toml"),
         )
@@ -7695,7 +7708,7 @@ group = "default"
         });
         let cfg_obj = KbConfig::parse_toml(
             &format!(
-                "[engine]\nurl = \"http://127.0.0.1:{port_obj}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+                "[engine]\nurl = \"http://127.0.0.1:{port_obj}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"{tmp_dir}\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
             ),
             Path::new("obj.toml"),
         )
@@ -7732,7 +7745,7 @@ group = "default"
         });
         let cfg_ok = KbConfig::parse_toml(
             &format!(
-                "[engine]\nurl = \"http://127.0.0.1:{port_ok}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"/tmp\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
+                "[engine]\nurl = \"http://127.0.0.1:{port_ok}\"\n[[sources]]\nkey = \"notes\"\nname = \"Notes\"\npath = \"{tmp_dir}\"\nprefix = \"kb-notes\"\ngroup = \"default\"\n"
             ),
             Path::new("ok.toml"),
         )
